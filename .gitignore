@@ -1,0 +1,5 @@
+data/
+tls/
+__pycache__/
+*.pyc
+*.part

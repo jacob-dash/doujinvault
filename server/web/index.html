@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>DoujinVault</title>
+<link rel="icon" href="/logo">
+<link rel="stylesheet" href="/fonts/fonts.css">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<nav role="navigation">
+  <a class="logo" href="/"><img src="/logo" alt="" height="30"></a>
+  <form class="search" id="search-form" role="search">
+    <input type="search" name="q" id="search-q" placeholder="e.g. full color" autocapitalize="none" autocomplete="off" spellcheck="false" aria-controls="suggest">
+    <button type="submit" class="btn btn-primary btn-square" aria-label="Search">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"><circle cx="10" cy="10" r="6.5"/><path d="M15 15l6 6"/></svg>
+    </button>
+    <div id="suggest" role="listbox" hidden></div>
+  </form>
+  <button type="button" id="hamburger" class="btn btn-secondary btn-square" aria-label="Toggle menu"><span class="line"></span><span class="line"></span><span class="line"></span></button>
+  <div class="collapse" id="collapse">
+    <ul class="menu left">
+      <li><a href="/random/">Random</a></li>
+      <li><a href="/tags/">Tags</a></li>
+      <li><a href="/artists/">Artists</a></li>
+      <li><a href="/characters/">Characters</a></li>
+      <li><a href="/parodies/">Parodies</a></li>
+      <li><a href="/groups/">Groups</a></li>
+      <li><a href="/videos/">Videos</a></li>
+    </ul>
+    <ul class="menu right">
+      <li class="menu-favorites"><a href="/favorites/"><span class="color-icon">&#9829;</span> Favorites</a></li>
+      <li class="menu-add"><a href="/queue/">Add <span id="pending-badge" class="badge" hidden></span></a></li>
+    </ul>
+  </div>
+</nav>
+<div id="content"></div>
+<script src="/app.js"></script>
+</body>
+</html>

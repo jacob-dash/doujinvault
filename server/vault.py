@@ -1,0 +1,950 @@
+"""DoujinVault - local doujinshi / video archive server.
+
+Standard library only (videos additionally need `yt-dlp`, run as a subprocess).
+Everything is stored under ../data (override with the VAULT_DATA env var):
+
+    data/vault.db                    sqlite index
+    data/galleries/<id>/<files>      pages, page thumbnails, cover
+    data/videos/<id>/video.*         video, thumbnail, yt-dlp info json
+"""
+import json
+import mimetypes
+import os
+import queue
+import re
+import shutil
+import sqlite3
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("VAULT_PORT", "8765"))
+# Short name: with "127.0.0.2 vault" in the hosts file, http://vault/ opens the library.
+# It gets its own loopback address so port 80 there never clashes with another local server.
+ALIAS = os.environ.get("VAULT_ALIAS", "vault").strip().lower()
+ALIAS_IP = "127.0.0.2"
+# With a certificate in tls/ the short name is served over HTTPS and http://vault/ redirects to it.
+TLS_CERT = Path(__file__).resolve().parent.parent / "tls" / "cert.pem"
+TLS_KEY = TLS_CERT.with_name("key.pem")
+ROOT = Path(__file__).resolve().parent
+WEB = ROOT / "web"
+DATA = Path(os.environ.get("VAULT_DATA", ROOT.parent / "data")).resolve()
+GALLERIES = DATA / "galleries"
+VIDEOS = DATA / "videos"
+
+NH_API = "https://nhentai.net/api/v2"
+USER_AGENT = "DoujinVault/0.1 (personal offline archive)"
+PER_PAGE = 25
+TAG_TYPES = ("tag", "artist", "character", "parody", "group", "language", "category")
+PLURALS = {"tags": "tag", "artists": "artist", "characters": "character",
+           "parodies": "parody", "groups": "group", "languages": "language",
+           "categories": "category"}
+
+mimetypes.add_type("image/webp", ".webp")
+mimetypes.add_type("video/mp4", ".mp4")
+mimetypes.add_type("video/webm", ".webm")
+mimetypes.add_type("video/x-matroska", ".mkv")
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/css", ".css")          # never trust the Windows registry for these:
+mimetypes.add_type("text/html", ".html")        # responses are sent with nosniff
+mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("font/woff2", ".woff2")
+
+# Video links are only accepted from these sites (and their subdomains). Add more with the
+# VAULT_VIDEO_SITES env var, e.g.  set VAULT_VIDEO_SITES=vimeo.com,example.org
+VIDEO_SITES = {"youtube.com", "youtu.be", "youtube-nocookie.com", "xvideos.com", "xvideos.es", "xvideos.red"}
+VIDEO_SITES |= {s.strip().lower() for s in os.environ.get("VAULT_VIDEO_SITES", "").split(",") if s.strip()}
+MAX_BODY = 256 * 1024
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    # the vault's pages may only load things from the vault itself
+    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+                               "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+}
+
+# --------------------------------------------------------------------------- db
+
+_db_lock = threading.RLock()
+_db = None
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS galleries(
+  id INTEGER PRIMARY KEY, media_id TEXT, title_en TEXT, title_jp TEXT, title_pretty TEXT,
+  num_pages INTEGER DEFAULT 0, upload_date INTEGER, saved_at INTEGER, favorite INTEGER DEFAULT 0,
+  status TEXT DEFAULT 'queued', pages_done INTEGER DEFAULT 0, error TEXT,
+  cover_file TEXT, cover_w INTEGER, cover_h INTEGER,
+  thumb_file TEXT, thumb_w INTEGER, thumb_h INTEGER, raw_json TEXT);
+CREATE TABLE IF NOT EXISTS pages(
+  gallery_id INTEGER, number INTEGER, file TEXT, thumb_file TEXT,
+  width INTEGER, height INTEGER, thumb_w INTEGER, thumb_h INTEGER,
+  PRIMARY KEY(gallery_id, number));
+CREATE TABLE IF NOT EXISTS tags(id INTEGER PRIMARY KEY, type TEXT, name TEXT, slug TEXT);
+CREATE TABLE IF NOT EXISTS gallery_tags(gallery_id INTEGER, tag_id INTEGER, PRIMARY KEY(gallery_id, tag_id));
+CREATE INDEX IF NOT EXISTS gt_tag ON gallery_tags(tag_id);
+CREATE TABLE IF NOT EXISTS videos(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT UNIQUE, site TEXT, ext_id TEXT, title TEXT,
+  uploader TEXT, duration INTEGER, upload_date TEXT, saved_at INTEGER, favorite INTEGER DEFAULT 0,
+  status TEXT DEFAULT 'queued', progress REAL DEFAULT 0, error TEXT,
+  file TEXT, thumb_file TEXT, tags TEXT, description TEXT);
+"""
+
+
+def db_init():
+    global _db
+    DATA.mkdir(parents=True, exist_ok=True)
+    GALLERIES.mkdir(exist_ok=True)
+    VIDEOS.mkdir(exist_ok=True)
+    _db = sqlite3.connect(DATA / "vault.db", check_same_thread=False)
+    _db.row_factory = sqlite3.Row
+    _db.executescript(SCHEMA)
+    _db.commit()
+
+
+def q(sql, args=()):
+    with _db_lock:
+        return [dict(r) for r in _db.execute(sql, args).fetchall()]
+
+
+def q1(sql, args=()):
+    rows = q(sql, args)
+    return rows[0] if rows else None
+
+
+def x(sql, args=()):
+    with _db_lock:
+        cur = _db.execute(sql, args)
+        _db.commit()
+        return cur
+
+
+# ------------------------------------------------------------------ networking
+
+def http_get(url, timeout=40):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def nh_api(path):
+    last = None
+    for attempt in range(4):
+        try:
+            return json.loads(http_get(NH_API + path))
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise RuntimeError("Gallery not found on nhentai") from None
+            last = e
+            wait = int(e.headers.get("Retry-After") or 0) if e.code == 429 else 0
+            time.sleep(min(wait or 3 * (attempt + 1), 60))
+        except Exception as e:  # network trouble
+            last = e
+            time.sleep(3 * (attempt + 1))
+    raise RuntimeError(f"nhentai API failed: {last}")
+
+
+_cdn = {"t": 0, "image": ["https://i1.nhentai.net"], "thumb": ["https://t1.nhentai.net"]}
+
+
+def cdn():
+    if time.time() - _cdn["t"] > 3600:
+        try:
+            c = nh_api("/cdn")
+            _cdn["image"] = c.get("image_servers") or _cdn["image"]
+            _cdn["thumb"] = c.get("thumb_servers") or _cdn["thumb"]
+        except Exception:
+            pass
+        _cdn["t"] = time.time()
+    return _cdn
+
+
+def fetch_file(servers, path, dest, seed=0):
+    """Download servers[i]/path to dest, rotating servers on failure. Skips existing files."""
+    if dest.exists() and dest.stat().st_size > 0:
+        return
+    last = None
+    for attempt in range(5):
+        base = servers[(seed + attempt) % len(servers)]
+        try:
+            data = http_get(f"{base}/{path}")
+            if not data:
+                raise RuntimeError("empty response")
+            tmp = dest.with_name(dest.name + ".part")
+            tmp.write_bytes(data)
+            tmp.replace(dest)
+            return
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code == 429:
+                time.sleep(min(int(e.headers.get("Retry-After") or 5), 60))
+            else:
+                time.sleep(1 + attempt)
+        except Exception as e:
+            last = e
+            time.sleep(1 + attempt)
+    raise RuntimeError(f"{path}: {last}")
+
+
+# ------------------------------------------------------------- gallery archive
+
+gallery_q = queue.Queue()
+video_q = queue.Queue()
+_pending_g = set()
+_pending_v = set()
+_pending_lock = threading.Lock()
+
+
+def enqueue_gallery(gid):
+    gid = int(gid)
+    row = q1("SELECT status FROM galleries WHERE id=?", (gid,))
+    if row and row["status"] == "complete":
+        return "complete"
+    with _pending_lock:
+        if gid in _pending_g:
+            return row["status"] if row else "queued"
+        _pending_g.add(gid)
+    if row:
+        x("UPDATE galleries SET status='queued', error=NULL WHERE id=?", (gid,))
+    else:
+        x("INSERT INTO galleries(id, title_en, title_pretty, saved_at, status) VALUES(?,?,?,?, 'queued')",
+          (gid, f"#{gid}", f"#{gid}", int(time.time())))
+    gallery_q.put(gid)
+    return "queued"
+
+
+def store_gallery_meta(gid, m):
+    t = m.get("title") or {}
+    cover, thumb = m.get("cover") or {}, m.get("thumbnail") or {}
+    base = lambda p: p.rsplit("/", 1)[-1] if p else None
+    with _db_lock:
+        _db.execute(
+            """UPDATE galleries SET media_id=?, title_en=?, title_jp=?, title_pretty=?, num_pages=?,
+               upload_date=?, cover_file=?, cover_w=?, cover_h=?, thumb_file=?, thumb_w=?, thumb_h=?,
+               raw_json=? WHERE id=?""",
+            (m.get("media_id"), t.get("english") or t.get("pretty") or f"#{gid}", t.get("japanese"),
+             t.get("pretty") or t.get("english"), len(m.get("pages") or []) or m.get("num_pages", 0),
+             m.get("upload_date"), base(cover.get("path")), cover.get("width"), cover.get("height"),
+             base(thumb.get("path")), thumb.get("width"), thumb.get("height"),
+             json.dumps({k: v for k, v in m.items() if k != "comments"}), gid))
+        _db.execute("DELETE FROM gallery_tags WHERE gallery_id=?", (gid,))
+        for tag in m.get("tags") or []:
+            _db.execute("INSERT OR REPLACE INTO tags(id, type, name, slug) VALUES(?,?,?,?)",
+                        (tag["id"], tag["type"], tag["name"], tag.get("slug") or tag["name"]))
+            _db.execute("INSERT OR IGNORE INTO gallery_tags VALUES(?,?)", (gid, tag["id"]))
+        _db.execute("DELETE FROM pages WHERE gallery_id=?", (gid,))
+        for p in m.get("pages") or []:
+            _db.execute("INSERT INTO pages VALUES(?,?,?,?,?,?,?,?)",
+                        (gid, p["number"], base(p["path"]), base(p.get("thumbnail")), p.get("width"),
+                         p.get("height"), p.get("thumbnail_width"), p.get("thumbnail_height")))
+        _db.commit()
+
+
+def archive_gallery(gid):
+    x("UPDATE galleries SET status='downloading', error=NULL WHERE id=?", (gid,))
+    row = q1("SELECT raw_json FROM galleries WHERE id=?", (gid,))
+    try:
+        m = nh_api(f"/galleries/{gid}")
+    except Exception:
+        # Site unreachable/removed: fall back to metadata we already hold, if any.
+        if not (row and row["raw_json"]):
+            raise
+        m = json.loads(row["raw_json"])
+    store_gallery_meta(gid, m)
+    d = GALLERIES / str(gid)
+    d.mkdir(parents=True, exist_ok=True)
+    servers = cdn()
+    name = lambda p: d / p.rsplit("/", 1)[-1]
+    done = {"n": 0}
+    lock = threading.Lock()
+    errors = []
+
+    def job(kind, path, number):
+        try:
+            fetch_file(servers[kind], path, name(path), seed=number)
+            if kind == "image":
+                with lock:
+                    done["n"] += 1
+                    n = done["n"]
+                if n % 3 == 0:
+                    x("UPDATE galleries SET pages_done=? WHERE id=?", (n, gid))
+        except Exception as e:
+            errors.append(str(e))
+
+    jobs = []
+    for key in ("cover", "thumbnail"):
+        if (m.get(key) or {}).get("path"):
+            jobs.append(("thumb", m[key]["path"], 0))
+    for p in m.get("pages") or []:
+        jobs.append(("image", p["path"], p["number"]))
+        if p.get("thumbnail"):
+            jobs.append(("thumb", p["thumbnail"], p["number"]))
+    with ThreadPoolExecutor(4) as pool:
+        for j in jobs:
+            pool.submit(job, *j)
+    if errors:
+        x("UPDATE galleries SET status='error', pages_done=?, error=? WHERE id=?",
+          (done["n"], f"{len(errors)} file(s) failed - {errors[0]}", gid))
+    else:
+        x("UPDATE galleries SET status='complete', pages_done=?, error=NULL WHERE id=?", (done["n"], gid))
+
+
+def gallery_worker():
+    while True:
+        gid = gallery_q.get()
+        try:
+            if q1("SELECT 1 FROM galleries WHERE id=?", (gid,)):  # may have been deleted while queued
+                archive_gallery(gid)
+        except Exception as e:
+            x("UPDATE galleries SET status='error', error=? WHERE id=?", (str(e)[:500], gid))
+        finally:
+            with _pending_lock:
+                _pending_g.discard(gid)
+
+
+# --------------------------------------------------------------- video archive
+
+def normalize_video_url(url):
+    u = urllib.parse.urlsplit(url.strip())
+    host = u.netloc.lower()
+    if host.endswith("youtu.be"):
+        return f"https://www.youtube.com/watch?v={u.path.strip('/')}"
+    if "youtube.com" in host:
+        qs = urllib.parse.parse_qs(u.query)
+        if qs.get("v"):
+            return f"https://www.youtube.com/watch?v={qs['v'][0]}"
+        m = re.match(r"/(?:shorts|live|embed)/([\w-]+)", u.path)
+        if m:
+            return f"https://www.youtube.com/watch?v={m.group(1)}"
+    return urllib.parse.urlunsplit((u.scheme, u.netloc, u.path, u.query, ""))
+
+
+def video_site_ok(url):
+    try:
+        u = urllib.parse.urlsplit(url)
+        host = (u.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return u.scheme in ("http", "https") and any(host == s or host.endswith("." + s) for s in VIDEO_SITES)
+
+
+def site_of(url):
+    host = urllib.parse.urlsplit(url).netloc.lower()
+    host = re.sub(r"^(www|m)\.", "", host)
+    return host.split(".")[0] if host.count(".") == 1 else host.split(".")[-2]
+
+
+def enqueue_video(url):
+    url = normalize_video_url(url)
+    row = q1("SELECT id, status FROM videos WHERE url=?", (url,))
+    if row and row["status"] == "complete":
+        return row["id"], "complete"
+    if row:
+        vid = row["id"]
+    else:
+        vid = x("INSERT INTO videos(url, site, title, saved_at) VALUES(?,?,?,?)",
+                (url, site_of(url), url, int(time.time()))).lastrowid
+    with _pending_lock:
+        if vid in _pending_v:
+            return vid, row["status"] if row else "queued"
+        _pending_v.add(vid)
+    x("UPDATE videos SET status='queued', error=NULL, progress=0 WHERE id=?", (vid,))
+    video_q.put(vid)
+    return vid, "queued"
+
+
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+MEDIA_EXT = (".mp4", ".webm", ".mkv", ".mov", ".m4v")
+
+
+def run_ytdlp(vid, d, target, extra=()):
+    """Run yt-dlp into folder d. Returns (media files, last output lines)."""
+    cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist", "--newline", "--no-colors",
+           "--write-info-json", "--write-thumbnail", "--convert-thumbnails", "jpg",
+           "-f", "bv*+ba/b", "-S", "res:1080,vcodec:h264,acodec:m4a",
+           "--merge-output-format", "mp4", "-o", str(d / "video.%(ext)s"), *extra, "--", target]
+    if shutil.which("node"):
+        cmd[3:3] = ["--js-runtimes", "node"]
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            encoding="utf-8", errors="replace", creationflags=flags)
+    tail, last = [], 0
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        m = re.match(r"\[download\]\s+([\d.]+)%", line)
+        if m:
+            if time.time() - last > 1:
+                last = time.time()
+                x("UPDATE videos SET progress=? WHERE id=?", (float(m.group(1)), vid))
+        else:
+            tail = (tail + [line])[-12:]
+    proc.wait()
+    media = [f for f in d.glob("video.*") if f.suffix.lower() in MEDIA_EXT] if proc.returncode == 0 else []
+    return media, tail
+
+
+def xvideos_resolve(url):
+    """yt-dlp's XVideos extractor lags behind site changes; ask the site's own player endpoint
+    for the stream instead. Returns (stream url, metadata dict)."""
+    def get(u):
+        if not u.startswith("https://"):    # these addresses come from the page: web only, never file:// etc.
+            raise RuntimeError("xvideos: unexpected address")
+        req = urllib.request.Request(u, headers={"User-Agent": BROWSER_UA, "Referer": url,
+                                                 "X-Requested-With": "XMLHttpRequest"})
+        with urllib.request.urlopen(req, timeout=40) as r:
+            return r.read()
+
+    page = get(url).decode("utf-8", "replace")
+    find = lambda pat: (re.search(pat, page) or [None, None])[1]
+    eid = find(r"setEncodedIdVideo\('([^']+)'\)") or find(r'"encoded_id_video":"([^"]+)"')
+    if not eid:
+        raise RuntimeError("xvideos: could not find the video id on the page")
+    cdn_id = find(r"setIdCdnHLS\('(\d+)'\)") or "10"
+    origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(url))
+    data = json.loads(get(f"{origin}/html5player/getvideo/{eid}/{cdn_id}"))
+    stream = data.get("hls") or data.get("mp4_high") or data.get("mp4_low")
+    if not stream or not str(stream).startswith("https://"):
+        raise RuntimeError("xvideos: the site returned no stream for this video")
+    meta = {"id": eid, "extractor_key": "xvideos"}
+    title = find(r"setVideoTitle\('((?:[^'\\]|\\.)*)'\)")
+    if title:
+        meta["title"] = re.sub(r"\\(.)", r"\1", title)
+    meta["uploader"] = find(r"setUploaderName\('([^']*)'\)") or find(r'"uploader":"([^"]+)"')
+    dur = re.search(r'"duration":\s*"PT(\d+)H(\d+)M(\d+)S"', page)
+    if dur:
+        meta["duration"] = int(dur[1]) * 3600 + int(dur[2]) * 60 + int(dur[3])
+    date = find(r'"uploadDate":\s*"(\d{4}-\d{2}-\d{2})')
+    if date:
+        meta["upload_date"] = date.replace("-", "")
+    tags = find(r'"video_tags":(\[[^\]]*\])')
+    if tags:
+        try:
+            meta["tags"] = json.loads(tags)
+        except ValueError:
+            pass
+    thumb = find(r'"thumbnailUrl":\s*\[\s*"([^"]+)"') or find(r"setThumbUrl169\('([^']+)'\)")
+    if thumb:
+        try:
+            meta["thumb_bytes"] = get(thumb)
+        except Exception:
+            pass
+    return stream, meta
+
+
+def archive_video(vid):
+    row = q1("SELECT url FROM videos WHERE id=?", (vid,))
+    if not row:
+        return
+    d = VIDEOS / str(vid)
+    d.mkdir(parents=True, exist_ok=True)
+    x("UPDATE videos SET status='downloading', error=NULL WHERE id=?", (vid,))
+    override = {}
+    media, tail = run_ytdlp(vid, d, row["url"])
+    if not media and "xvideos." in row["url"]:
+        first_tail = tail
+        try:
+            stream, override = xvideos_resolve(row["url"])
+            media, tail = run_ytdlp(vid, d, stream, ("--referer", row["url"], "--user-agent", BROWSER_UA))
+        except Exception as e:
+            tail = first_tail + [f"ERROR: fallback failed: {e}"]
+    if not media:
+        errs = [l for l in tail if l.startswith("ERROR")] or tail[-2:]
+        if any("No module named yt_dlp" in l for l in tail):
+            errs = ["yt-dlp is not installed. Run:  python -m pip install -U \"yt-dlp[default]\""]
+        raise RuntimeError(" | ".join(errs)[:600] or "yt-dlp failed")
+    info = {}
+    info_file = d / "video.info.json"
+    if info_file.exists():
+        info = json.loads(info_file.read_text(encoding="utf-8"))
+    thumb = d / "video.jpg"
+    if override.get("thumb_bytes"):
+        thumb.write_bytes(override.pop("thumb_bytes"))
+    info.update({k: v for k, v in override.items() if v})
+    x("""UPDATE videos SET status='complete', progress=100, file=?, thumb_file=?, title=?, uploader=?,
+         duration=?, upload_date=?, ext_id=?, site=?, tags=?, description=? WHERE id=?""",
+      (media[0].name, thumb.name if thumb.exists() else None, info.get("title") or row["url"],
+       info.get("uploader") or info.get("channel"), int(info.get("duration") or 0),
+       info.get("upload_date"), info.get("id"),
+       (info.get("extractor_key") or site_of(row["url"])).lower(),
+       json.dumps((info.get("tags") or [])[:40]), (info.get("description") or "")[:4000], vid))
+
+
+def video_worker():
+    while True:
+        vid = video_q.get()
+        try:
+            archive_video(vid)
+        except Exception as e:
+            x("UPDATE videos SET status='error', error=? WHERE id=?", (str(e)[:600], vid))
+        finally:
+            with _pending_lock:
+                _pending_v.discard(vid)
+
+
+def save_input(text):
+    """Accepts nhentai links / bare gallery IDs / video URLs, whitespace separated."""
+    out = []
+    for tok in re.split(r"[\s,]+", text or ""):
+        tok = tok.strip()
+        if not tok:
+            continue
+        m = re.fullmatch(r"#?(\d{1,8})", tok) or re.search(r"nhentai\.(?:net|to|xxx)/g/(\d+)", tok)
+        if m:
+            gid = int(m.group(1))
+            out.append({"kind": "gallery", "id": gid, "status": enqueue_gallery(gid)})
+        elif video_site_ok(tok):
+            vid, status = enqueue_video(tok)
+            out.append({"kind": "video", "id": vid, "status": status})
+        elif re.match(r"https?://", tok):
+            out.append({"kind": "unknown", "input": tok[:200], "status": "site not allowed"})
+        else:
+            out.append({"kind": "unknown", "input": tok, "status": "ignored"})
+    return out
+
+
+# ------------------------------------------------------------------- api views
+
+def gallery_item(r):
+    gid = r["id"]
+    thumb = r["thumb_file"] or r["cover_file"]
+    return {"id": gid, "title": r["title_en"], "pretty": r["title_pretty"], "japanese": r["title_jp"],
+            "num_pages": r["num_pages"], "pages_done": r["pages_done"], "status": r["status"],
+            "error": r["error"], "favorite": bool(r["favorite"]), "saved_at": r["saved_at"],
+            "upload_date": r["upload_date"],
+            "local": r["media_id"] == "local",  # imported from files: no page on nhentai
+            "thumb": f"/media/galleries/{gid}/{thumb}" if thumb else None,
+            "thumb_w": r["thumb_w"] or r["cover_w"], "thumb_h": r["thumb_h"] or r["cover_h"],
+            "cover": f"/media/galleries/{gid}/{r['cover_file']}" if r["cover_file"] else None,
+            "cover_w": r["cover_w"], "cover_h": r["cover_h"]}
+
+
+TAG_EXISTS = ("EXISTS(SELECT 1 FROM gallery_tags gt JOIN tags t ON t.id=gt.tag_id "
+              "WHERE gt.gallery_id=g.id AND {})")
+
+
+def search_where(query):
+    where, args = [], []
+    for neg, typ, quoted, bare in re.findall(r'(-?)(?:(\w+):)?(?:"([^"]*)"|(\S+))', query or ""):
+        val = (quoted or bare).strip().lower()
+        if not val:
+            continue
+        typ = PLURALS.get(typ.lower(), typ.lower())
+        if typ in TAG_TYPES:
+            cond = TAG_EXISTS.format("t.type=? AND (lower(t.name)=? OR t.slug=?)")
+            a = [typ, val, val.replace(" ", "-")]
+        else:
+            if typ:  # unknown prefix such as "re:zero" - treat the whole thing as text
+                val = f"{typ}:{val}"
+            like = f"%{val}%"
+            cond = ("(lower(g.title_en) LIKE ? OR lower(ifnull(g.title_jp,'')) LIKE ? OR "
+                    + TAG_EXISTS.format("lower(t.name) LIKE ?") + ")")
+            a = [like, like, like]
+        where.append(("NOT " if neg else "") + cond)
+        args += a
+    return where, args
+
+
+SORTS = {"recent": "g.saved_at DESC, g.id DESC", "uploaded": "g.upload_date DESC",
+         "title": "g.title_pretty COLLATE NOCASE", "pages": "g.num_pages DESC", "random": "RANDOM()"}
+
+
+def list_galleries(p):
+    where, args = search_where(p.get("q", ""))
+    if p.get("fav"):
+        where.append("g.favorite=1")
+    if p.get("tag_type") in TAG_TYPES and p.get("slug"):
+        where.append(TAG_EXISTS.format("t.type=? AND t.slug=?"))
+        args += [p["tag_type"], p["slug"]]
+    w = ("WHERE " + " AND ".join(where)) if where else ""
+    per = min(int(p.get("per_page") or PER_PAGE), 100)
+    page = max(int(p.get("page") or 1), 1)
+    total = q1(f"SELECT COUNT(*) c FROM galleries g {w}", args)["c"]
+    rows = q(f"SELECT * FROM galleries g {w} ORDER BY {SORTS.get(p.get('sort'), SORTS['recent'])} "
+             f"LIMIT ? OFFSET ?", args + [per, (page - 1) * per])
+    return {"result": [gallery_item(r) for r in rows], "total": total, "page": page,
+            "num_pages": max((total + per - 1) // per, 1)}
+
+
+def gallery_detail(gid):
+    r = q1("SELECT * FROM galleries WHERE id=?", (gid,))
+    if not r:
+        return None
+    out = gallery_item(r)
+    out["tags"] = q(
+        """SELECT t.type, t.name, t.slug,
+             (SELECT COUNT(*) FROM gallery_tags g2 WHERE g2.tag_id=t.id) AS count
+           FROM gallery_tags gt JOIN tags t ON t.id=gt.tag_id WHERE gt.gallery_id=?
+           ORDER BY count DESC, t.name""", (gid,))
+    base = f"/media/galleries/{gid}/"
+    out["pages"] = [{"n": p["number"], "src": base + p["file"],
+                     "thumb": base + (p["thumb_file"] or p["file"]),
+                     "w": p["width"], "h": p["height"], "tw": p["thumb_w"], "th": p["thumb_h"]}
+                    for p in q("SELECT * FROM pages WHERE gallery_id=? ORDER BY number", (gid,))]
+    return out
+
+
+def list_tags(typ, sort):
+    order = "count DESC, t.name" if sort == "popular" else "t.name COLLATE NOCASE"
+    return q(f"""SELECT t.type, t.name, t.slug, COUNT(*) AS count FROM tags t
+                 JOIN gallery_tags gt ON gt.tag_id=t.id WHERE t.type=?
+                 GROUP BY t.id ORDER BY {order}""", (typ,))
+
+
+def video_item(r):
+    base = f"/media/videos/{r['id']}/"
+    return {"id": r["id"], "url": r["url"], "site": r["site"], "title": r["title"],
+            "uploader": r["uploader"], "duration": r["duration"], "upload_date": r["upload_date"],
+            "saved_at": r["saved_at"], "favorite": bool(r["favorite"]), "status": r["status"],
+            "progress": r["progress"], "error": r["error"],
+            "src": base + r["file"] if r["file"] else None,
+            "thumb": base + r["thumb_file"] if r["thumb_file"] else None,
+            "tags": json.loads(r["tags"] or "[]"), "description": r["description"]}
+
+
+def list_videos(p):
+    where, args = [], []
+    for term in (p.get("q") or "").lower().split():
+        where.append("(lower(title) LIKE ? OR lower(ifnull(uploader,'')) LIKE ? OR lower(ifnull(tags,'')) LIKE ?)")
+        args += [f"%{term}%"] * 3
+    if p.get("fav"):
+        where.append("favorite=1")
+    if p.get("site"):
+        where.append("site=?")
+        args.append(p["site"])
+    w = ("WHERE " + " AND ".join(where)) if where else ""
+    per, page = 24, max(int(p.get("page") or 1), 1)
+    total = q1(f"SELECT COUNT(*) c FROM videos {w}", args)["c"]
+    rows = q(f"SELECT * FROM videos {w} ORDER BY saved_at DESC, id DESC LIMIT ? OFFSET ?",
+             args + [per, (page - 1) * per])
+    return {"result": [video_item(r) for r in rows], "total": total, "page": page,
+            "num_pages": max((total + per - 1) // per, 1),
+            "sites": [r["site"] for r in q("SELECT DISTINCT site FROM videos ORDER BY site")]}
+
+
+def suggest_view(p):
+    """Search-box suggestions: tags matching the word being typed, plus title matches."""
+    term = (p.get("term") or "").strip().lower()
+    typ = PLURALS.get((p.get("type") or "").lower(), (p.get("type") or "").lower())
+    full = (p.get("q") or "").strip().lower()
+    out = {"tags": [], "galleries": [], "videos": []}
+    if term:
+        where, args = "lower(t.name) LIKE ?", [f"%{term}%"]
+        if typ in TAG_TYPES:
+            where += " AND t.type=?"
+            args.append(typ)
+        out["tags"] = q(
+            f"""SELECT t.type, t.name, t.slug, COUNT(*) AS count FROM tags t
+                JOIN gallery_tags gt ON gt.tag_id=t.id WHERE {where} GROUP BY t.id
+                ORDER BY (lower(t.name) LIKE ?) DESC, count DESC, t.name LIMIT 8""", args + [term + "%"])
+    if len(full) >= 2 and ":" not in full:
+        like = f"%{full}%"
+        out["galleries"] = [gallery_item(r) for r in q(
+            """SELECT * FROM galleries g WHERE lower(g.title_en) LIKE ? OR lower(ifnull(g.title_jp,'')) LIKE ?
+               OR CAST(g.id AS TEXT)=? ORDER BY g.saved_at DESC LIMIT 5""", (like, like, full.lstrip("#")))]
+        out["videos"] = [video_item(r) for r in q(
+            """SELECT * FROM videos WHERE status='complete' AND (lower(title) LIKE ?
+               OR lower(ifnull(uploader,'')) LIKE ?) ORDER BY saved_at DESC LIMIT 4""", (like, like))]
+    return out
+
+
+def status_view(p):
+    out = {"galleries": {}, "video": None}
+    ids = [int(i) for i in re.findall(r"\d+", p.get("g", ""))][:200]
+    if ids:
+        marks = ",".join("?" * len(ids))
+        for r in q(f"SELECT id, status, pages_done, num_pages FROM galleries WHERE id IN ({marks})", ids):
+            out["galleries"][r["id"]] = {"status": r["status"], "done": r["pages_done"], "total": r["num_pages"]}
+    if p.get("u"):
+        r = q1("SELECT id, status, progress FROM videos WHERE url=?", (normalize_video_url(p["u"]),))
+        out["video"] = r
+    return out
+
+
+def stats_view():
+    return {"galleries": q1("SELECT COUNT(*) c FROM galleries WHERE status='complete'")["c"],
+            "videos": q1("SELECT COUNT(*) c FROM videos WHERE status='complete'")["c"],
+            "pending": q1("SELECT (SELECT COUNT(*) FROM galleries WHERE status IN ('queued','downloading'))"
+                          " + (SELECT COUNT(*) FROM videos WHERE status IN ('queued','downloading')) c")["c"]}
+
+
+def queue_view():
+    return {"galleries": [gallery_item(r) for r in
+                          q("SELECT * FROM galleries WHERE status!='complete' ORDER BY saved_at")],
+            "videos": [video_item(r) for r in q("SELECT * FROM videos WHERE status!='complete' ORDER BY saved_at")]}
+
+
+# ---------------------------------------------------------------- http handler
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "DoujinVault/0.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def end_headers(self):
+        for k, v in SECURITY_HEADERS.items():
+            self.send_header(k, v)
+        super().end_headers()
+
+    # -- helpers
+    def send_json(self, obj, code=200):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def send_file(self, path, cache="no-cache"):
+        try:
+            size = path.stat().st_size
+            f = open(path, "rb")
+        except OSError:
+            return self.send_json({"error": "not found"}, 404)
+        with f:
+            start, end, code = 0, size - 1, 200
+            m = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range", ""))
+            if m and (m.group(1) or m.group(2)):
+                if m.group(1):
+                    start = int(m.group(1))
+                    end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+                else:
+                    start = max(size - int(m.group(2)), 0)
+                if start > end or start >= size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                code = 206
+            length = end - start + 1
+            self.send_response(code)
+            self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", cache)
+            if code == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            f.seek(start)
+            try:
+                while length > 0:
+                    chunk = f.read(min(256 * 1024, length))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    length -= len(chunk)
+            except (ConnectionError, OSError):
+                self.close_connection = True
+
+    def allowed(self):
+        """Only this machine's browser / the extension may talk to us (blocks CSRF + DNS rebinding)."""
+        host = (self.headers.get("Host") or "").lower()
+        if host not in (f"127.0.0.1:{PORT}", f"localhost:{PORT}", ALIAS, f"{ALIAS}:80", f"{ALIAS}:443") or not host:
+            return False
+        origin = self.headers.get("Origin") or ""
+        # The addon marks its requests with this header. A web page cannot add a custom header
+        # to a cross-site request without a preflight, and preflights are never answered here.
+        if self.headers.get("X-DoujinVault") or origin.startswith("moz-extension://"):
+            return True
+        read_only = self.command in ("GET", "HEAD")
+        # Requests started by some other site (or another local web app): the only thing allowed
+        # is plainly opening a vault page in a tab. No embedding, no probing, no API calls.
+        if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+            return (read_only and self.headers.get("Sec-Fetch-Mode") == "navigate"
+                    and self.headers.get("Sec-Fetch-Dest") == "document")
+        if read_only or not origin:
+            return True
+        return origin in (f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}", f"http://{ALIAS}", f"https://{ALIAS}")
+
+    def body_json(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if n < 0 or n > MAX_BODY:
+            self.close_connection = True
+            raise ValueError("request too large")
+        if not n:
+            return {}
+        try:
+            data = json.loads(self.rfile.read(n).decode("utf-8"))
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    # -- routing
+    def route(self):
+        if not self.allowed():
+            return self.send_json({"error": "forbidden"}, 403)
+        url = urllib.parse.urlsplit(self.path)
+        path = urllib.parse.unquote(url.path)
+        p = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
+        method = "GET" if self.command == "HEAD" else self.command
+        body = self.body_json() if method in ("POST", "DELETE") else {}
+
+        if path.startswith("/media/"):
+            target = (DATA / path[len("/media/"):]).resolve()
+            if DATA not in target.parents or target.name == "vault.db":
+                return self.send_json({"error": "forbidden"}, 403)
+            return self.send_file(target, "private, max-age=86400")
+
+        if path.startswith("/api/"):
+            return self.api(method, path[5:].strip("/").split("/"), p, body)
+
+        if method != "GET":
+            return self.send_json({"error": "not found"}, 404)
+        if path == "/logo":  # your own logo: drop logo.png / .svg / .webp / .jpg into the data folder
+            for ext in ("svg", "png", "webp", "jpg", "jpeg", "gif"):
+                if (DATA / f"logo.{ext}").is_file():
+                    return self.send_file(DATA / f"logo.{ext}")
+            return self.send_file(WEB / "default-logo.svg")
+        static = (WEB / path.lstrip("/")).resolve()
+        if WEB in static.parents and static.is_file():
+            return self.send_file(static)
+        return self.send_file(WEB / "index.html")  # SPA fallback
+
+    def api(self, method, parts, p, body):
+        head = parts[0]
+        if method == "GET":
+            if parts == ["galleries"]:
+                return self.send_json(list_galleries(p))
+            if head == "galleries" and len(parts) == 2 and parts[1].isdigit():
+                g = gallery_detail(int(parts[1]))
+                return self.send_json(g or {"error": "not found"}, 200 if g else 404)
+            if parts == ["tags"]:
+                return self.send_json(list_tags(PLURALS.get(p.get("type"), p.get("type", "tag")), p.get("sort")))
+            if parts == ["videos"]:
+                return self.send_json(list_videos(p))
+            if head == "videos" and len(parts) == 2 and parts[1].isdigit():
+                r = q1("SELECT * FROM videos WHERE id=?", (int(parts[1]),))
+                return self.send_json(video_item(r) if r else {"error": "not found"}, 200 if r else 404)
+            if parts == ["suggest"]:
+                return self.send_json(suggest_view(p))
+            if parts == ["status"]:
+                return self.send_json(status_view(p))
+            if parts == ["stats"]:
+                return self.send_json(stats_view())
+            if parts == ["queue"]:
+                return self.send_json(queue_view())
+        elif method == "POST":
+            if parts == ["save"]:
+                return self.send_json({"saved": save_input(str(body.get("input", "")))})
+            if len(parts) == 3 and parts[1].isdigit() and parts[2] == "favorite" and head in ("galleries", "videos"):
+                x(f"UPDATE {head} SET favorite = 1 - favorite WHERE id=?", (int(parts[1]),))
+                r = q1(f"SELECT favorite FROM {head} WHERE id=?", (int(parts[1]),))
+                return self.send_json({"favorite": bool(r and r["favorite"])})
+        elif method == "DELETE":
+            if len(parts) == 2 and parts[1].isdigit() and head in ("galleries", "videos"):
+                rid = int(parts[1])
+                if head == "galleries":
+                    x("DELETE FROM pages WHERE gallery_id=?", (rid,))
+                    x("DELETE FROM gallery_tags WHERE gallery_id=?", (rid,))
+                x(f"DELETE FROM {head} WHERE id=?", (rid,))
+                shutil.rmtree((GALLERIES if head == "galleries" else VIDEOS) / str(rid), ignore_errors=True)
+                return self.send_json({"deleted": True})
+        return self.send_json({"error": "not found"}, 404)
+
+    def handle_one(self):
+        try:
+            self.route()
+        except (ConnectionError, BrokenPipeError):
+            self.close_connection = True
+        except Exception as e:
+            try:
+                self.send_json({"error": str(e)}, 500)
+            except Exception:
+                self.close_connection = True
+
+    do_GET = do_HEAD = do_POST = do_DELETE = handle_one
+
+
+class ToHttps(BaseHTTPRequestHandler):
+    """Port 80 on the short name: send the browser to the HTTPS address, serve nothing."""
+    server_version = "DoujinVault"
+    sys_version = ""
+
+    def log_message(self, *a):
+        pass
+
+    def redirect(self):
+        path = self.path if self.path.startswith("/") and not self.path.startswith("//") else "/"
+        self.send_response(308)
+        self.send_header("Location", f"https://{ALIAS}{path}")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_GET = do_HEAD = redirect
+
+
+def serve_alias():
+    def start(port, handler):
+        s = ThreadingHTTPServer((ALIAS_IP, port), handler)
+        s.daemon_threads = True
+        return s
+
+    if TLS_CERT.exists() and TLS_KEY.exists():
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(TLS_CERT, TLS_KEY)
+        secure = start(443, Handler)
+        # Handshake in the request thread, so a stalled client cannot hold up the others.
+        secure.socket = ctx.wrap_socket(secure.socket, server_side=True, do_handshake_on_connect=False)
+        threading.Thread(target=secure.serve_forever, daemon=True).start()
+        print(f"Also at https://{ALIAS}/")
+        plain = start(80, ToHttps)
+    else:
+        plain = start(80, Handler)
+        print(f"Also at http://{ALIAS}/")
+    threading.Thread(target=plain.serve_forever, daemon=True).start()
+
+
+def main():
+    db_init()
+    # Resume anything interrupted by a previous shutdown.
+    for r in q("SELECT id FROM galleries WHERE status IN ('queued','downloading') ORDER BY saved_at"):
+        with _pending_lock:
+            _pending_g.add(r["id"])
+        gallery_q.put(r["id"])
+    for r in q("SELECT id FROM videos WHERE status IN ('queued','downloading') ORDER BY saved_at"):
+        with _pending_lock:
+            _pending_v.add(r["id"])
+        video_q.put(r["id"])
+    threading.Thread(target=gallery_worker, daemon=True).start()
+    threading.Thread(target=video_worker, daemon=True).start()
+    # On Windows "reuse address" would let a second copy bind the same port and share the database.
+    ThreadingHTTPServer.allow_reuse_address = os.name != "nt"
+    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    srv.daemon_threads = True
+    print(f"DoujinVault running at http://{HOST}:{PORT}/   (data: {DATA})")
+    if ALIAS:
+        try:
+            serve_alias()
+        except (OSError, ssl.SSLError) as e:
+            print(f"Short name {ALIAS} unavailable: {e}")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

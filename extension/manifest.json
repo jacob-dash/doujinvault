@@ -1,0 +1,31 @@
+{
+  "manifest_version": 2,
+  "name": "DoujinVault",
+  "version": "0.1.0",
+  "description": "Save nhentai galleries and YouTube / xvideos videos to your local DoujinVault archive.",
+  "icons": { "48": "icon.svg", "96": "icon.svg" },
+  "browser_specific_settings": {
+    "gecko": { "id": "doujinvault@local", "strict_min_version": "115.0" }
+  },
+  "permissions": ["http://127.0.0.1/*", "activeTab", "contextMenus"],
+  "background": { "scripts": ["background.js"] },
+  "browser_action": {
+    "default_title": "DoujinVault",
+    "default_icon": "icon.svg",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://nhentai.net/*"],
+      "js": ["nh.js"],
+      "css": ["inject.css"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["*://*.youtube.com/*", "*://*.xvideos.com/*"],
+      "js": ["video.js"],
+      "css": ["inject.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}

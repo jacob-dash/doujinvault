@@ -1,0 +1,28 @@
+/* DoujinVault buttons injected into nhentai / YouTube / xvideos */
+.dv-main { margin-left: 4px; cursor: pointer; }
+.dv-main.dv-done { background: #2e9e4f !important; color: #fff !important; }
+.dv-main.dv-busy { background: #b7791f !important; color: #fff !important; }
+.dv-main.dv-err, .dv-main.dv-off { background: #8a1f2d !important; color: #fff !important; }
+
+.gallery { position: relative; }
+.dv-tile {
+  position: absolute; top: 5px; right: 5px; z-index: 30; width: 30px; height: 30px; padding: 0;
+  border: 0; border-radius: 3px; background: rgba(13, 13, 13, .85); color: #fff;
+  font: 700 16px/30px sans-serif; text-align: center; cursor: pointer; opacity: 0; transition: opacity .12s;
+}
+.gallery:hover .dv-tile, .dv-tile.dv-done, .dv-tile.dv-busy, .dv-tile.dv-err { opacity: 1; }
+.dv-tile:hover { background: #ed2553; }
+.dv-tile.dv-done { background: #2e9e4f; }
+.dv-tile.dv-busy { background: #b7791f; }
+.dv-tile.dv-err, .dv-tile.dv-off { background: #8a1f2d; }
+
+.dv-float {
+  position: fixed; right: 18px; bottom: 18px; z-index: 2147483000; height: 38px; padding: 0 14px;
+  border: 0; border-radius: 4px; background: #ed2553; color: #fff; cursor: pointer;
+  font: 700 14px/38px "Segoe UI", Arial, sans-serif; box-shadow: 0 3px 12px rgba(0, 0, 0, .5); opacity: .92;
+}
+.dv-float[hidden] { display: none !important; }
+.dv-float:hover { opacity: 1; }
+.dv-float.dv-done { background: #2e9e4f; }
+.dv-float.dv-busy { background: #b7791f; }
+.dv-float.dv-err, .dv-float.dv-off { background: #8a1f2d; }

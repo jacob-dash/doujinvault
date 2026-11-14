@@ -1,0 +1,622 @@
+/* DoujinVault single-page UI (no dependencies). */
+'use strict';
+
+const content = document.getElementById('content');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const enc = encodeURIComponent;
+
+// When another server shows the vault under a prefix it sets data-base on <html>.
+// Paths in this file are always written without it; based() adds it to markup, here() strips it.
+const BASE = document.documentElement.dataset.base || '';
+const based = (html) => (BASE ? html.replace(/\b(href|src|poster)="\/(?!\/)/g, `$1="${BASE}/`) : html);
+const here = () => location.pathname.slice(BASE.length) || '/';
+
+const ICONS = {
+  heart: '<path d="M12 20.5s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7.6a4.3 4.3 0 0 1 7.5 2.7c0 5.6-7.5 10.2-7.5 10.2z"/>',
+  book: '<path d="M12 6.3c-2.6-1.6-5.2-1.8-8-.8v12.2c2.8-1 5.4-.8 8 .8 2.6-1.6 5.2-1.8 8-.8V5.5c-2.8-1-5.4-.8-8 .8zM12 6.3v12.2"/>',
+  external: '<path d="M14 5h5v5M19 5l-8 8M17 13.5V19H5V7h5.5"/>',
+  trash: '<path d="M5 7h14M10 7V4.5h4V7M7 7l.8 12.5h8.4L17 7M10.5 10.5v6M13.5 10.5v6"/>',
+  download: '<path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19.5h14"/>',
+  prev: '<path d="M14.5 5.5L8 12l6.5 6.5"/>',
+  next: '<path d="M9.5 5.5L16 12l-6.5 6.5"/>',
+  first: '<path d="M12 5.5L5.5 12l6.5 6.5M18.5 5.5L12 12l6.5 6.5"/>',
+  last: '<path d="M12 5.5l6.5 6.5-6.5 6.5M5.5 5.5L12 12l-6.5 6.5"/>',
+};
+const icon = (name, filled) => `<svg class="ic${filled ? ' fill' : ''}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
+
+async function api(path, opts) {
+  const r = await fetch(BASE + '/api' + path, opts);
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401 && BASE) location.href = '/admin?next=' + enc(location.pathname);   // signed out of the host site
+  if (!r.ok) throw Object.assign(new Error(data.error || r.statusText), { status: r.status });
+  return data;
+}
+const post = (path, body) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+
+const TYPES = { tag: 'Tags', artist: 'Artists', character: 'Characters', parody: 'Parodies', group: 'Groups', language: 'Languages', category: 'Categories' };
+const PLURAL = { tags: 'tag', artists: 'artist', characters: 'character', parodies: 'parody', groups: 'group' };
+const FIELD_ORDER = ['parody', 'character', 'tag', 'artist', 'group', 'language', 'category'];
+
+let pollTimer = null;   // re-render timer for pages showing in-progress downloads
+let renderToken = 0;    // guards against out-of-order async renders
+let keyHandler = null;
+
+/* ---------------------------------------------------------------- helpers */
+
+function fmtDate(ts) {
+  if (!ts) return '';
+  return new Date(ts * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+}
+function fmtDuration(s) {
+  if (!s) return '';
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(sec).padStart(2, '0');
+}
+function setTitle(t) { document.title = t ? `${t} » DoujinVault` : 'DoujinVault'; }
+function withParams(params) {
+  const u = new URL(location.href);
+  for (const [k, v] of Object.entries(params)) (v === null || v === '') ? u.searchParams.delete(k) : u.searchParams.set(k, v);
+  return here() + u.search;
+}
+
+function tile(g) {
+  const ratio = g.thumb_w && g.thumb_h ? Math.min((g.thumb_h / g.thumb_w) * 100, 160) : 141;
+  const pending = g.status !== 'complete';
+  const state = g.status === 'error' ? '<span class="state error">error</span>'
+    : pending ? `<span class="state">${g.status === 'queued' ? 'queued' : `${g.pages_done}/${g.num_pages || '?'}`}</span>` : '';
+  return `<div class="gallery${pending ? ' pending' : ''}">
+    <a href="/g/${g.id}/" class="cover" style="padding:0 0 ${ratio.toFixed(1)}% 0">
+      ${g.thumb ? `<img loading="lazy" alt="" src="${esc(g.thumb)}">` : ''}
+      ${g.favorite ? '<span class="fav-dot">&#9829;</span>' : ''}${state}
+      <div class="caption">${esc(g.title)}</div>
+    </a></div>`;
+}
+
+function pagination(page, numPages) {
+  if (numPages <= 1) return '';
+  const link = (p, label, cls = '') => `<a class="${cls}" href="${esc(withParams({ page: p === 1 ? null : p }))}">${label}</a>`;
+  let out = '';
+  if (page > 1) out += link(1, '&laquo;') + link(page - 1, '&lsaquo;');
+  const from = Math.max(1, page - 4), to = Math.min(numPages, page + 4);
+  if (from > 1) out += '<span class="gap">&hellip;</span>';
+  for (let p = from; p <= to; p++) out += p === page ? `<span class="current">${p}</span>` : link(p, p);
+  if (to < numPages) out += '<span class="gap">&hellip;</span>';
+  if (page < numPages) out += link(page + 1, '&rsaquo;') + link(numPages, '&raquo;');
+  return `<section class="pagination">${out}</section>`;
+}
+
+function sortBar(current) {
+  const opts = [['recent', 'Recent'], ['uploaded', 'Uploaded'], ['title', 'Title'], ['pages', 'Pages']];
+  return `<div class="sort"><div class="sort-type">${opts.map(([k, label]) =>
+    `<a class="${k === current ? 'current' : ''}" href="${esc(withParams({ sort: k === 'recent' ? null : k, page: null }))}">${label}</a>`).join('')}</div></div>`;
+}
+
+function schedulePoll(fn, ms = 3000) {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(fn, ms);
+}
+
+async function refreshBadge() {
+  try {
+    const s = await api('/stats');
+    const b = document.getElementById('pending-badge');
+    b.hidden = !s.pending;
+    b.textContent = s.pending;
+  } catch (e) { /* server restarting */ }
+}
+
+/* ------------------------------------------------------------ list pages */
+
+async function listPage({ heading, icon = '', params = {}, emptyHtml }) {
+  const sp = new URLSearchParams(location.search);
+  const page = parseInt(sp.get('page') || '1', 10);
+  const sort = sp.get('sort') || 'recent';
+  const query = new URLSearchParams({ ...params, page, sort });
+  const data = await api('/galleries?' + query);
+  const body = data.result.length ? data.result.map(tile).join('')
+    : `<div class="empty">${emptyHtml || 'Nothing here yet.'}</div>`;
+  const html = `${data.total > 1 ? sortBar(sort) : ''}
+    <div class="container index-container">
+      <h1>${icon}${heading} <span class="count">(${data.total.toLocaleString()})</span></h1>
+      ${body}
+    </div>${pagination(data.page, data.num_pages)}`;
+  return { html, pending: data.result.some((g) => g.status === 'queued' || g.status === 'downloading') };
+}
+
+const EMPTY_HOME = `Your vault is empty. Open a gallery on nhentai and press <b>Save to Vault</b>,
+  or paste links on the <a href="/queue/">Add</a> page.`;
+
+async function home() {
+  setTitle('');
+  return listPage({ heading: 'Recently Saved', icon: '<span class="color-icon">&#9733;</span> ', emptyHtml: EMPTY_HOME });
+}
+async function favorites() {
+  setTitle('Favorites');
+  return listPage({ heading: 'Favorites', icon: '<span class="color-icon">&#9829;</span> ', params: { fav: 1 },
+    emptyHtml: 'No favorites yet. Press the Favorite button on any saved gallery.' });
+}
+async function search() {
+  const qs = (new URLSearchParams(location.search).get('q') || '').trim();
+  document.getElementById('search-q').value = qs;
+  const m = qs.match(/^#?(\d+)$/);
+  if (m) {  // a bare ID jumps straight to the gallery, like nhentai does
+    try { await api('/galleries/' + m[1]); navigate(`/g/${m[1]}/`, true); return null; } catch (e) { /* fall through */ }
+  }
+  setTitle(`Search: ${qs}`);
+  return listPage({ heading: `Results for &ldquo;${esc(qs)}&rdquo;`, params: { q: qs }, emptyHtml: 'No results in your vault.' });
+}
+async function tagged(type, slug) {
+  const name = decodeURIComponent(slug).replace(/-/g, ' ');
+  setTitle(`${name} - ${type}`);
+  return listPage({
+    heading: `<span style="text-transform:capitalize">${esc(type)}</span> <span class="tag"><span class="name">${esc(name)}</span></span>`,
+    params: { tag_type: type, slug: decodeURIComponent(slug) },
+  });
+}
+
+async function tagIndex(plural) {
+  const type = PLURAL[plural];
+  const sort = new URLSearchParams(location.search).get('sort') === 'popular' ? 'popular' : 'name';
+  setTitle(TYPES[type]);
+  const tags = await api(`/tags?type=${type}&sort=${sort}`);
+  let body = '';
+  if (!tags.length) body = '<div class="empty">Nothing here yet.</div>';
+  else if (sort === 'popular') body = tags.map(tagHtml).join('');
+  else {
+    let letter = null;
+    for (const t of tags) {
+      const l = /[a-z]/i.test(t.name[0]) ? t.name[0].toUpperCase() : '#';
+      if (l !== letter) { letter = l; body += `<h3 class="tag-letter">${l}</h3>`; }
+      body += tagHtml(t);
+    }
+  }
+  return { html: `<div class="sort"><div class="sort-type">
+      <a class="${sort === 'name' ? 'current' : ''}" href="/${plural}/">Alphabetical</a>
+      <a class="${sort === 'popular' ? 'current' : ''}" href="/${plural}/?sort=popular">Popular</a></div></div>
+    <div class="container" id="tag-container">${body}</div>` };
+}
+
+const tagHtml = (t) => `<a class="tag" href="/${t.type}/${enc(t.slug)}/"><span class="name">${esc(t.name)}</span><span class="count">${t.count}</span></a>`;
+
+/* --------------------------------------------------------- gallery detail */
+
+function splitTitle(full, pretty) {
+  const i = pretty ? (full || '').indexOf(pretty) : -1;
+  if (i < 0) return `<span class="pretty">${esc(full)}</span>`;
+  return `<span class="before">${esc(full.slice(0, i))}</span><span class="pretty">${esc(pretty)}</span><span class="after">${esc(full.slice(i + pretty.length))}</span>`;
+}
+
+async function gallery(id) {
+  let g;
+  try { g = await api('/galleries/' + id); } catch (e) {
+    return { html: `<div class="container index-container"><h1>Gallery #${esc(id)} is not in your vault</h1>
+      <div class="buttons" style="justify-content:center"><button class="btn btn-primary" data-save="${esc(id)}">&#10515; Save it now</button>
+      <a class="btn btn-secondary" href="https://nhentai.net/g/${esc(id)}/" rel="noreferrer">Open on nhentai</a></div></div>` };
+  }
+  setTitle(g.pretty || g.title);
+  const groups = {};
+  for (const t of g.tags) (groups[t.type] = groups[t.type] || []).push(t);
+  const fields = FIELD_ORDER.filter((k) => groups[k]).map((k) =>
+    `<div class="tag-container"><span class="field">${TYPES[k]}:</span><span class="tags">${groups[k].map(tagHtml).join('')}</span></div>`).join('');
+  const pending = g.status !== 'complete';
+  const notice = g.status === 'error'
+    ? `<div class="notice error"><b>Download incomplete.</b> ${esc(g.error || '')} <button class="btn btn-secondary btn-thin" data-save="${g.id}">Retry</button></div>`
+    : pending ? `<div class="notice">Archiving&hellip; ${g.pages_done} / ${g.num_pages || '?'} pages</div>` : '';
+  const html = `<div class="container" id="bigcontainer">
+      <div id="cover"><a href="/g/${g.id}/1/">${g.cover ? `<img alt="" src="${esc(g.cover)}" width="${g.cover_w || 350}" height="${g.cover_h || 500}">` : ''}</a></div>
+      <div id="info-block"><div id="info">
+        <h1 class="title">${splitTitle(g.title, g.pretty)}</h1>
+        ${g.japanese ? `<h2 class="title"><span class="pretty">${esc(g.japanese)}</span></h2>` : ''}
+        <div class="actions">
+          <div class="meta">${g.local ? '' : `<span id="gallery_id"><span class="hash">#</span>${g.id}</span>`}<span>${g.num_pages} pages</span>${g.upload_date ? `<span>Uploaded ${fmtDate(g.upload_date)}</span>` : ''}<span>Saved ${fmtDate(g.saved_at)}</span></div>
+          <div class="buttons">
+            <button class="btn ${g.favorite ? 'btn-primary' : 'btn-secondary'}" data-fav="galleries/${g.id}" title="${g.favorite ? 'Remove from favorites' : 'Add to favorites'}">${icon('heart', g.favorite)}${g.favorite ? 'Favorited' : 'Favorite'}</button>
+            <a class="btn btn-secondary" href="/g/${g.id}/1/">${icon('book')}Read</a>
+            ${g.local ? '' : `<a class="btn btn-secondary" href="https://nhentai.net/g/${g.id}/" target="_blank" rel="noreferrer noopener">${icon('external')}Original</a>`}
+            <button class="btn btn-secondary" data-del="galleries/${g.id}" data-back="/">${icon('trash')}Delete</button>
+          </div>
+        </div>${notice}
+        <section id="tags">${fields}</section>
+      </div></div>
+    </div>
+    <div class="container" id="thumbnail-container"><div class="thumbs">${g.pages.map((p) =>
+      `<div class="thumb-container"><a class="gallerythumb" href="/g/${g.id}/${p.n}/"><img loading="lazy" alt="Page ${p.n}" src="${esc(p.thumb)}" width="${p.tw || 200}" height="${p.th || 282}"></a></div>`).join('')}</div></div>`;
+  return { html, pending: g.status === 'queued' || g.status === 'downloading' };
+}
+
+/* ----------------------------------------------------------------- reader */
+
+const readerCache = {};
+
+async function reader(id, n) {
+  const g = readerCache[id] || await api('/galleries/' + id);
+  if (g.status === 'complete') readerCache[id] = g;
+  const total = g.pages.length;
+  n = Math.min(Math.max(n, 1), total || 1);
+  const page = g.pages[n - 1];
+  if (!page) return { html: '<div class="container index-container"><div class="empty">No pages downloaded yet.</div></div>' };
+  setTitle(`${g.pretty || g.title} - Page ${n}`);
+  const href = (p) => `/g/${id}/${p}/`;
+  const step = (name, p, label, on) => `<a class="${on ? '' : 'invisible'}" href="${href(p)}" title="${label}" aria-label="${label}">${icon(name)}</a>`;
+  const bar = `<section class="reader-bar">
+      <a class="back" href="/g/${id}/" title="Back to the gallery">${icon('prev')}<span>${esc(g.pretty || g.title)}</span></a>
+      <div class="reader-pagination">
+        ${step('first', 1, 'First page', n > 1)}${step('prev', n - 1, 'Previous page', n > 1)}
+        <button class="page-number" data-jump title="Jump to page"><span class="current">${n}</span><span class="of">of</span><span class="num-pages">${total}</span></button>
+        ${step('next', n + 1, 'Next page', n < total)}${step('last', total, 'Last page', n < total)}
+      </div>
+    </section>`;
+  const go = (p) => navigate(p < 1 ? `/g/${id}/` : p > total ? `/g/${id}/` : href(p));
+  keyHandler = (e) => {
+    if (e.target.matches('input, textarea') || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (e.key === 'ArrowRight' || e.key === 'd') go(n + 1);
+    else if (e.key === 'ArrowLeft' || e.key === 'a') go(n - 1);
+  };
+  for (const next of g.pages.slice(n, n + 2)) new Image().src = BASE + next.src;  // preload
+  return {
+    html: `${bar}<section id="image-container"><img src="${esc(page.src)}" width="${page.w || ''}" height="${page.h || ''}" alt="Page ${n}"></section>`,
+    after() {
+      document.getElementById('image-container').addEventListener('click', (e) => {
+        const r = e.currentTarget.getBoundingClientRect();
+        go((e.clientX - r.left) < r.width * 0.35 ? n - 1 : n + 1);
+      });
+      content.querySelectorAll('[data-jump]').forEach((b) => b.addEventListener('click', () => {
+        const p = parseInt(prompt(`Jump to page (1-${total})`, n), 10);
+        if (p >= 1 && p <= total) navigate(href(p));
+      }));
+    },
+    keepScroll: false,
+    reading: true,
+  };
+}
+
+/* ----------------------------------------------------------------- videos */
+
+const SITE_NAMES = { youtube: 'YouTube', xvideos: 'XVideos' };
+
+function videoCard(v) {
+  if (v.status !== 'complete') {
+    return `<div class="video-card pending"><a class="vthumb" href="/queue/">${v.status === 'error' ? 'error' : v.status === 'queued' ? 'queued' : Math.round(v.progress) + '%'}</a>
+      <span class="vtitle">${esc(v.title)}</span><div class="vmeta">${esc(v.site)}</div></div>`;
+  }
+  return `<div class="video-card"><a class="vthumb" href="/v/${v.id}/">
+      ${v.thumb ? `<img loading="lazy" alt="" src="${esc(v.thumb)}">` : ''}
+      <span class="site">${esc(SITE_NAMES[v.site] || v.site)}</span>${v.duration ? `<span class="duration">${fmtDuration(v.duration)}</span>` : ''}</a>
+    <a class="vtitle" href="/v/${v.id}/">${v.favorite ? '<span class="color-icon">&#9829;</span> ' : ''}${esc(v.title)}</a>
+    <div class="vmeta">${esc(v.uploader || '')}</div></div>`;
+}
+
+async function videos() {
+  setTitle('Videos');
+  const sp = new URLSearchParams(location.search);
+  const params = new URLSearchParams({ page: sp.get('page') || 1 });
+  for (const k of ['q', 'site', 'fav']) if (sp.get(k)) params.set(k, sp.get(k));
+  const data = await api('/videos?' + params);
+  const site = sp.get('site') || '';
+  const filters = `<div class="sort"><div class="sort-type">
+      <a class="${!site && !sp.get('fav') ? 'current' : ''}" href="/videos/">All</a>
+      ${data.sites.map((s) => `<a class="${s === site ? 'current' : ''}" href="/videos/?site=${enc(s)}">${esc(SITE_NAMES[s] || s)}</a>`).join('')}
+      <a class="${sp.get('fav') ? 'current' : ''}" href="/videos/?fav=1">Favorites</a></div>
+    <form class="sort-type" data-vsearch><input name="q" value="${esc(sp.get('q') || '')}" placeholder="search videos"></form></div>`;
+  const body = data.result.length ? `<div class="video-grid">${data.result.map(videoCard).join('')}</div>`
+    : `<div class="empty">No videos yet. Use the <b>Save to Vault</b> button on a YouTube or xvideos page, or paste a link on the <a href="/queue/">Add</a> page.</div>`;
+  return {
+    html: `${filters}<div class="container index-container"><h1><span class="color-icon">&#9654;</span> Videos <span class="count">(${data.total})</span></h1>${body}</div>${pagination(data.page, data.num_pages)}`,
+    pending: data.result.some((v) => v.status === 'queued' || v.status === 'downloading'),
+    after() {
+      const f = content.querySelector('[data-vsearch]');
+      f.addEventListener('submit', (e) => { e.preventDefault(); navigate(withParams({ q: f.q.value.trim(), page: null })); });
+    },
+  };
+}
+
+async function video(id) {
+  let v;
+  try { v = await api('/videos/' + id); } catch (e) {
+    return { html: '<div class="container index-container"><div class="empty">Video not found.</div></div>' };
+  }
+  setTitle(v.title);
+  if (!v.src) return { html: `<div class="container index-container"><h1>${esc(v.title)}</h1><div class="empty">Not downloaded yet - see the <a href="/queue/">queue</a>.</div></div>` };
+  const date = v.upload_date ? `${v.upload_date.slice(0, 4)}-${v.upload_date.slice(4, 6)}-${v.upload_date.slice(6, 8)}` : '';
+  return { html: `<div class="container" id="player-container"><video controls autoplay preload="metadata" src="${esc(v.src)}" ${v.thumb ? `poster="${esc(v.thumb)}"` : ''}></video></div>
+    <div class="container video-info">
+      <h1>${esc(v.title)}</h1>
+      <div class="actions">
+        <div class="meta">${[esc(v.uploader || ''), date, fmtDuration(v.duration), esc(SITE_NAMES[v.site] || v.site)].filter(Boolean).map((m) => `<span>${m}</span>`).join('')}</div>
+        <div class="buttons">
+          <button class="btn ${v.favorite ? 'btn-primary' : 'btn-secondary'}" data-fav="videos/${v.id}" title="${v.favorite ? 'Remove from favorites' : 'Add to favorites'}">${icon('heart', v.favorite)}${v.favorite ? 'Favorited' : 'Favorite'}</button>
+          <a class="btn btn-secondary" href="${esc(v.url)}" target="_blank" rel="noreferrer noopener">${icon('external')}Original</a>
+          <a class="btn btn-secondary" href="${esc(v.src)}" download>${icon('download')}Download</a>
+          <button class="btn btn-secondary" data-del="videos/${v.id}" data-back="/videos/">${icon('trash')}Delete</button>
+        </div>
+      </div>
+      ${v.tags.length ? `<div class="vtags">${v.tags.map((t) => `<a class="tag" href="/videos/?q=${enc(t)}"><span class="name">${esc(t)}</span></a>`).join('')}</div>` : ''}
+      ${v.description ? `<div class="desc">${esc(v.description)}</div>` : ''}
+    </div>` };
+}
+
+/* ------------------------------------------------------------ add / queue */
+
+let draft = '';
+let lastResult = '';
+
+async function queuePage() {
+  setTitle('Add & Downloads');
+  const active = document.activeElement;
+  const typing = active && active.id === 'add-input';
+  if (typing) draft = active.value;
+  const data = await api('/queue');
+  const rows = [
+    ...data.galleries.map((g) => {
+      const pct = g.num_pages ? (g.pages_done / g.num_pages) * 100 : 0;
+      return `<tr><td class="t"><a href="/g/${g.id}/">${esc(g.title)}</a>${g.error ? `<div class="err">${esc(g.error)}</div>` : ''}</td>
+        <td style="white-space:nowrap">${g.status === 'error' ? 'error' : `<span class="bar"><i style="width:${pct}%"></i></span>${g.pages_done}/${g.num_pages || '?'}`}</td>
+        <td style="white-space:nowrap;text-align:right">${g.status === 'error' ? `<button class="btn btn-secondary btn-thin" data-save="${g.id}">Retry</button> ` : ''}<button class="btn btn-secondary btn-thin" data-del="galleries/${g.id}">Remove</button></td></tr>`;
+    }),
+    ...data.videos.map((v) => `<tr><td class="t">${esc(v.title)}${v.error ? `<div class="err">${esc(v.error)}</div>` : ''}</td>
+        <td style="white-space:nowrap">${v.status === 'error' ? 'error' : `<span class="bar"><i style="width:${v.progress}%"></i></span>${v.status === 'queued' ? 'queued' : Math.round(v.progress) + '%'}`}</td>
+        <td style="white-space:nowrap;text-align:right">${v.status === 'error' ? `<button class="btn btn-secondary btn-thin" data-save="${esc(v.url)}">Retry</button> ` : ''}<button class="btn btn-secondary btn-thin" data-del="videos/${v.id}">Remove</button></td></tr>`),
+  ];
+  return {
+    html: `<div class="container add-box">
+        <h2>Add</h2>
+        <p>nhentai links or gallery IDs, YouTube and xvideos links - one per line.</p>
+        <textarea id="add-input" spellcheck="false" placeholder="https://nhentai.net/g/123456/&#10;123457&#10;https://www.youtube.com/watch?v=...">${esc(draft)}</textarea>
+        <div class="row"><button class="btn btn-primary" id="add-btn">Save</button><span class="result" id="add-result">${esc(lastResult)}</span></div>
+      </div>
+      <div class="container add-box"><h2>Downloads</h2>
+        ${rows.length ? `<table class="queue">${rows.join('')}</table>` : '<p style="margin:6px 0 0">Nothing in progress.</p>'}
+      </div>`,
+    pending: true,   // keep this page live
+    after() {
+      const input = document.getElementById('add-input');
+      if (typing) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
+      input.addEventListener('input', () => { draft = input.value; });
+      document.getElementById('add-btn').addEventListener('click', async () => {
+        if (!input.value.trim()) return;
+        const r = await post('/save', { input: input.value });
+        const ok = r.saved.filter((s) => s.kind !== 'unknown');
+        const dup = ok.filter((s) => s.status === 'complete').length;
+        lastResult = `${ok.length - dup} queued` + (dup ? `, ${dup} already saved` : '') +
+          (r.saved.length - ok.length ? `, ${r.saved.length - ok.length} not recognised` : '');
+        draft = '';
+        render();
+      });
+    },
+    keepScroll: true,
+  };
+}
+
+/* ----------------------------------------------------------------- router */
+
+const routes = [
+  [/^\/$/, home],
+  [/^\/favorites\/?$/, favorites],
+  [/^\/search\/?$/, search],
+  [/^\/g\/(\d+)\/?$/, (id) => gallery(id)],
+  [/^\/g\/(\d+)\/(\d+)\/?$/, (id, n) => reader(id, parseInt(n, 10))],
+  [/^\/(tags|artists|characters|parodies|groups)\/?$/, tagIndex],
+  [/^\/(tag|artist|character|parody|group|language|category)\/([^/]+)\/?$/, tagged],
+  [/^\/videos\/?$/, videos],
+  [/^\/v\/(\d+)\/?$/, (id) => video(id)],
+  [/^\/queue\/?$/, queuePage],
+  [/^\/random\/?$/, async () => {
+    const r = await api('/galleries?sort=random&per_page=1');
+    if (r.result.length) { navigate(`/g/${r.result[0].id}/`, true); return null; }
+    return { html: `<div class="container index-container"><div class="empty">${EMPTY_HOME}</div></div>` };
+  }],
+];
+
+async function render(isPoll = false) {
+  const token = ++renderToken;
+  clearTimeout(pollTimer);
+  if (!isPoll) keyHandler = null;
+  let view;
+  try {
+    const path = here();
+    const match = routes.map(([re, fn]) => [path.match(re), fn]).find(([m]) => m);
+    view = match ? await match[1](...match[0].slice(1))
+      : { html: '<div class="container index-container"><h1>404 - Not Found</h1><div class="empty"><a href="/">Return home</a></div></div>' };
+  } catch (e) {
+    view = { html: `<div class="container index-container"><h1>Something went wrong</h1><div class="empty">${esc(e.message)}</div></div>`, pending: true };
+  }
+  if (token !== renderToken || !view) return;
+  // Don't yank the page out from under an open video or text selection during background polls.
+  const focused = document.activeElement;
+  const typing = focused && content.contains(focused) && focused.matches('input, textarea');
+  if (isPoll && (String(getSelection()) || typing)) {
+    if (view.pending) schedulePoll(() => render(true));
+    return;
+  }
+  const y = scrollY;
+  document.documentElement.classList.toggle('reading', Boolean(view.reading));   // reader: no page scrolling at all
+  content.innerHTML = based(view.html);
+  if (view.after) view.after();
+  if (isPoll || view.keepScroll) scrollTo(0, y);
+  if (view.pending) schedulePoll(() => render(true));
+  document.querySelectorAll('nav .menu li').forEach((li) => li.classList.toggle('active', li.firstElementChild.getAttribute('href') === location.pathname));
+  if (!/^\/search\/?$/.test(here()) && document.activeElement !== searchInput) searchInput.value = '';
+  if (!isPoll) refreshBadge();
+}
+
+function navigate(url, replace = false) {
+  history[replace ? 'replaceState' : 'pushState'](null, '', BASE + url);
+  scrollTo(0, 0);
+  closeMenus();
+  render();
+}
+
+document.addEventListener('click', async (e) => {
+  const el = e.target.closest('a, button');
+  if (!el) return;
+  if (el.dataset.fav) {
+    await post(`/${el.dataset.fav}/favorite`);
+    return render();
+  }
+  if (el.dataset.del) {
+    if (!confirm('Delete this from your vault? The files will be removed from disk.')) return;
+    await api('/' + el.dataset.del, { method: 'DELETE' });
+    delete readerCache[el.dataset.del.split('/')[1]];
+    return el.dataset.back ? navigate(el.dataset.back) : render();
+  }
+  if (el.dataset.save) {
+    await post('/save', { input: el.dataset.save });
+    return render();
+  }
+  if (el.tagName === 'A') {
+    const full = el.getAttribute('href');
+    if (!full || !full.startsWith(BASE + '/') || el.target || el.hasAttribute('download')) return;
+    const href = full.slice(BASE.length);
+    if (href.startsWith('/media/')) return;
+    if (e.button !== 0 || e.ctrlKey || e.shiftKey || e.metaKey || e.altKey) return;
+    e.preventDefault();
+    navigate(href);
+  }
+});
+document.addEventListener('keydown', (e) => keyHandler && keyHandler(e));
+/* ------------------------------------------------------- nav menus */
+
+const nav = document.querySelector('nav');
+function closeMenus() {
+  nav.classList.remove('open');
+  hideSuggest();
+}
+document.getElementById('hamburger').addEventListener('click', () => nav.classList.toggle('open'));
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('#search-form')) hideSuggest();
+});
+
+/* ---------------------------------------------- search suggestions */
+
+const searchForm = document.getElementById('search-form');
+const searchInput = document.getElementById('search-q');
+const suggestBox = document.getElementById('suggest');
+let sgItems = [];      // actions for the rows currently shown, in order
+let sgActive = -1;
+let sgTimer = null;
+let sgSeq = 0;
+
+function recentSearches() {
+  try { return JSON.parse(localStorage.getItem('recent') || '[]'); } catch (e) { return []; }
+}
+function rememberSearch(v) {
+  try { localStorage.setItem('recent', JSON.stringify([v, ...recentSearches().filter((r) => r !== v)].slice(0, 6))); } catch (e) { /* storage blocked */ }
+}
+function runSearch(v) {
+  v = v.trim();
+  searchInput.value = v;
+  if (v) rememberSearch(v);
+  searchInput.blur();
+  navigate(v ? '/search/?q=' + enc(v) : '/');
+}
+// The word being typed: optional "-", optional "type:", then a bare or still-open quoted value.
+function currentToken(value) {
+  const m = value.match(/(-?)(?:(\w+):)?(?:"([^"]*)|([^\s"]*))$/);
+  return { prefix: value.slice(0, m.index), neg: m[1], type: m[2] || '', term: m[3] !== undefined ? m[3] : (m[4] || '') };
+}
+function hideSuggest() {
+  clearTimeout(sgTimer);
+  sgSeq++;
+  suggestBox.hidden = true;
+  sgItems = [];
+  sgActive = -1;
+}
+function setActive(i) {
+  if (i === sgActive) return;
+  sgActive = i;
+  suggestBox.querySelectorAll('.sg-item').forEach((el, n) => {
+    el.classList.toggle('active', n === i);
+    if (n === i) el.scrollIntoView({ block: 'nearest' });
+  });
+}
+function showSuggest(html, items) {
+  sgItems = items;
+  sgActive = -1;
+  suggestBox.innerHTML = based(html);
+  suggestBox.hidden = !html;
+}
+const HINT = '<div class="sg-hint"><code>artist:name</code> <code>tag:"full color"</code> <code>-excluded</code> <code>#id</code></div>';
+
+async function updateSuggest() {
+  const value = searchInput.value;
+  const seq = ++sgSeq;
+  if (!value.trim()) {
+    const recent = recentSearches();
+    const items = recent.map((r) => () => runSearch(r));
+    return showSuggest((recent.length ? '<div class="sg-head">Recent searches</div>' + recent.map((r) =>
+      `<div class="sg-item" role="option"><span class="sg-name">${esc(r)}</span></div>`).join('') : '') + HINT, items);
+  }
+  const tok = currentToken(value);
+  let data;
+  try {
+    data = await api('/suggest?' + new URLSearchParams({ q: value.trim(), term: tok.term, type: tok.type }));
+  } catch (e) { return; }
+  if (seq !== sgSeq) return;   // a newer keystroke already took over
+  let html = '';
+  const items = [];
+  if (data.tags.length) {
+    html += '<div class="sg-head">Tags</div>';
+    for (const t of data.tags) {
+      html += `<div class="sg-item" role="option"><span class="sg-kind ${esc(t.type)}">${esc(t.type)}</span><span class="sg-name">${esc(t.name)}</span><span class="sg-count">${t.count}</span></div>`;
+      items.push(() => runSearch(`${tok.prefix}${tok.neg}${t.type}:${/\s/.test(t.name) ? `"${t.name}"` : t.name}`));
+    }
+  }
+  if (data.galleries.length) {
+    html += '<div class="sg-head">Doujinshi</div>';
+    for (const g of data.galleries) {
+      html += `<div class="sg-item" role="option">${g.thumb ? `<img class="sg-thumb" alt="" src="${esc(g.thumb)}">` : '<span class="sg-thumb"></span>'}<span class="sg-name">${esc(g.pretty || g.title)}<small>#${g.id}</small></span><span class="sg-count">${g.num_pages}p</span></div>`;
+      items.push(() => { searchInput.blur(); navigate(`/g/${g.id}/`); });
+    }
+  }
+  if (data.videos.length) {
+    html += '<div class="sg-head">Videos</div>';
+    for (const v of data.videos) {
+      html += `<div class="sg-item" role="option">${v.thumb ? `<img class="sg-thumb wide" alt="" src="${esc(v.thumb)}">` : '<span class="sg-thumb wide"></span>'}<span class="sg-name">${esc(v.title)}<small>${esc(v.uploader || v.site)}</small></span><span class="sg-count">${fmtDuration(v.duration)}</span></div>`;
+      items.push(() => { searchInput.blur(); navigate(`/v/${v.id}/`); });
+    }
+  }
+  html += `<div class="sg-item sg-go" role="option"><span class="sg-name">Search for &ldquo;${esc(value.trim())}&rdquo;</span><kbd>Enter</kbd></div>`;
+  items.push(() => runSearch(value));
+  showSuggest(html, items);
+}
+
+searchInput.addEventListener('input', () => {
+  clearTimeout(sgTimer);
+  sgTimer = setTimeout(updateSuggest, 110);
+});
+searchInput.addEventListener('focus', updateSuggest);
+searchInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { hideSuggest(); return; }
+  if (suggestBox.hidden || !sgItems.length) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const n = sgItems.length;
+    setActive(e.key === 'ArrowDown' ? (sgActive + 1) % n : (sgActive - 1 + n) % n);
+  } else if (e.key === 'Enter' && sgActive >= 0) {
+    e.preventDefault();
+    const act = sgItems[sgActive];
+    hideSuggest();
+    act();
+  }
+});
+// mousedown (not click) so the choice lands before the input loses focus
+suggestBox.addEventListener('mousedown', (e) => {
+  e.preventDefault();
+  const row = e.target.closest('.sg-item');
+  if (!row) return;
+  const act = sgItems[[...suggestBox.querySelectorAll('.sg-item')].indexOf(row)];
+  hideSuggest();
+  if (act) act();
+});
+suggestBox.addEventListener('mousemove', (e) => {
+  const row = e.target.closest('.sg-item');
+  if (row) setActive([...suggestBox.querySelectorAll('.sg-item')].indexOf(row));
+});
+searchForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  hideSuggest();
+  runSearch(searchInput.value);
+});
+addEventListener('popstate', () => render());
+setInterval(refreshBadge, 5000);
+render();
