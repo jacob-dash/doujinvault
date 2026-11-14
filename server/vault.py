@@ -7,6 +7,7 @@ Everything is stored under ../data (override with the VAULT_DATA env var):
     data/galleries/<id>/<files>      pages, page thumbnails, cover
     data/videos/<id>/video.*         video, thumbnail, yt-dlp info json
 """
+import html
 import json
 import mimetypes
 import os
@@ -421,8 +422,10 @@ def xvideos_resolve(url):
     meta = {"id": eid, "extractor_key": "xvideos"}
     title = find(r"setVideoTitle\('((?:[^'\\]|\\.)*)'\)")
     if title:
-        meta["title"] = re.sub(r"\\(.)", r"\1", title)
-    meta["uploader"] = find(r"setUploaderName\('([^']*)'\)") or find(r'"uploader":"([^"]+)"')
+        # The page writes the title HTML-escaped ("&ndash;", "&amp;"): store the real characters.
+        meta["title"] = html.unescape(re.sub(r"\\(.)", r"\1", title))
+    uploader = find(r"setUploaderName\('([^']*)'\)") or find(r'"uploader":"([^"]+)"')
+    meta["uploader"] = html.unescape(uploader) if uploader else None
     dur = re.search(r'"duration":\s*"PT(\d+)H(\d+)M(\d+)S"', page)
     if dur:
         meta["duration"] = int(dur[1]) * 3600 + int(dur[2]) * 60 + int(dur[3])
@@ -432,7 +435,7 @@ def xvideos_resolve(url):
     tags = find(r'"video_tags":(\[[^\]]*\])')
     if tags:
         try:
-            meta["tags"] = json.loads(tags)
+            meta["tags"] = [html.unescape(t) for t in json.loads(tags) if isinstance(t, str)]
         except ValueError:
             pass
     thumb = find(r'"thumbnailUrl":\s*\[\s*"([^"]+)"') or find(r"setThumbUrl169\('([^']+)'\)")
