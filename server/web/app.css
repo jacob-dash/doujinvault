@@ -285,3 +285,6 @@ nav .menu li[hidden] { display: none; }
 .add-box form .btn { margin: 0; }
 .add-box p.result { margin: 8px 0 0; min-height: 1em; }
 .security .bar { margin-left: 6px; vertical-align: middle; }
+nav .menu li.menu-lock a { display: flex; align-items: center; }
+.lock-box h2 { display: flex; align-items: center; }
+.lock-box h2 .ic { width: 18px; height: 18px; }
