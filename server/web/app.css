@@ -270,3 +270,5 @@ table.queue .btn { margin: 0 0 0 4px; }
 @media (max-width: 500px) {
   .gallery { width: calc(50% - 2px); margin: 1px 1px 37px; }
 }
+.queue-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.queue-head .btn { margin: 0; display: inline-flex; align-items: center; gap: 4px; }

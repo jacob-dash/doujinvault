@@ -689,6 +689,25 @@ def queue_view():
             "videos": [video_item(r) for r in q("SELECT * FROM videos WHERE status!='complete' ORDER BY saved_at")]}
 
 
+def remove_failed():
+    """Drop every download that ended in an error, with whatever part of it reached the disk."""
+    gids = [r["id"] for r in q("SELECT id FROM galleries WHERE status='error'")]
+    vids = [r["id"] for r in q("SELECT id FROM videos WHERE status='error'")]
+    with _db_lock:
+        for gid in gids:
+            _db.execute("DELETE FROM pages WHERE gallery_id=?", (gid,))
+            _db.execute("DELETE FROM gallery_tags WHERE gallery_id=?", (gid,))
+            _db.execute("DELETE FROM galleries WHERE id=? AND status='error'", (gid,))
+        for vid in vids:
+            _db.execute("DELETE FROM videos WHERE id=? AND status='error'", (vid,))
+        _db.commit()
+    for gid in gids:
+        shutil.rmtree(GALLERIES / str(gid), ignore_errors=True)
+    for vid in vids:
+        shutil.rmtree(VIDEOS / str(vid), ignore_errors=True)
+    return {"galleries": len(gids), "videos": len(vids)}
+
+
 # ---------------------------------------------------------------- http handler
 
 class Handler(BaseHTTPRequestHandler):
@@ -856,6 +875,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = q1(f"SELECT favorite FROM {head} WHERE id=?", (int(parts[1]),))
                 return self.send_json({"favorite": bool(r and r["favorite"])})
         elif method == "DELETE":
+            if parts == ["queue", "failed"]:
+                return self.send_json(remove_failed())
             if len(parts) == 2 and parts[1].isdigit() and head in ("galleries", "videos"):
                 rid = int(parts[1])
                 if head == "galleries":

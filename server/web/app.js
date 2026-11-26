@@ -346,6 +346,7 @@ async function queuePage() {
   const typing = active && active.id === 'add-input';
   if (typing) draft = active.value;
   const data = await api('/queue');
+  const failed = [...data.galleries, ...data.videos].filter((x) => x.status === 'error').length;
   const rows = [
     ...data.galleries.map((g) => {
       const pct = g.num_pages ? (g.pages_done / g.num_pages) * 100 : 0;
@@ -364,7 +365,7 @@ async function queuePage() {
         <textarea id="add-input" spellcheck="false" placeholder="https://nhentai.net/g/123456/&#10;123457&#10;https://www.youtube.com/watch?v=...">${esc(draft)}</textarea>
         <div class="row"><button class="btn btn-primary" id="add-btn">Save</button><span class="result" id="add-result">${esc(lastResult)}</span></div>
       </div>
-      <div class="container add-box"><h2>Downloads</h2>
+      <div class="container add-box"><div class="queue-head"><h2>Downloads</h2>${failed ? `<button class="btn btn-secondary btn-thin" data-clear-failed="${failed}">${icon('trash')}Remove failed (${failed})</button>` : ''}</div>
         ${rows.length ? `<table class="queue">${rows.join('')}</table>` : '<p style="margin:6px 0 0">Nothing in progress.</p>'}
       </div>`,
     pending: true,   // keep this page live
@@ -458,6 +459,12 @@ document.addEventListener('click', async (e) => {
     await api('/' + el.dataset.del, { method: 'DELETE' });
     delete readerCache[el.dataset.del.split('/')[1]];
     return el.dataset.back ? navigate(el.dataset.back) : render();
+  }
+  if (el.dataset.clearFailed) {
+    const n = el.dataset.clearFailed;
+    if (!confirm(`Remove all ${n} failed download${n === '1' ? '' : 's'}? Any partly downloaded files are deleted too.`)) return;
+    await api('/queue/failed', { method: 'DELETE' });
+    return render();
   }
   if (el.dataset.save) {
     await post('/save', { input: el.dataset.save });
