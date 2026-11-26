@@ -20,6 +20,7 @@ const ICONS = {
   prev: '<path d="M14.5 5.5L8 12l6.5 6.5"/>',
   next: '<path d="M9.5 5.5L16 12l-6.5 6.5"/>',
   first: '<path d="M12 5.5L5.5 12l6.5 6.5M18.5 5.5L12 12l6.5 6.5"/>',
+  lock: '<path d="M7 11V8a5 5 0 0 1 10 0v3M5.5 11h13v9.5h-13zM12 15v2"/>',
   last: '<path d="M12 5.5l6.5 6.5-6.5 6.5M5.5 5.5L12 12l-6.5 6.5"/>',
 };
 const icon = (name, filled) => `<svg class="ic${filled ? ' fill' : ''}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
@@ -44,7 +45,7 @@ function showLock(message = '') {
   document.documentElement.classList.remove('reading');
   setTitle('Locked');
   content.innerHTML = `<div class="container add-box lock-box">
-      <h2>&#128274; Vault locked</h2>
+      <h2>${icon('lock')}Vault locked</h2>
       <p>Everything is stored encrypted. Enter your passphrase to open it.</p>
       <form id="unlock-form"><input type="password" id="unlock-pw" autocomplete="current-password" placeholder="Passphrase" autofocus>
       <button class="btn btn-primary" type="submit">Unlock</button></form>
@@ -449,7 +450,7 @@ function securityBox(vs) {
   }
   const m = vs.migrate;
   return `<div class="container add-box security"><div class="queue-head"><h2>Encryption: on</h2>
-      <button class="btn btn-secondary btn-thin" data-lock>&#128274; Lock now</button></div>
+      <button class="btn btn-secondary btn-thin" data-lock>${icon('lock')}Lock now</button></div>
       ${m ? `<p>Encrypting existing files: ${m.done.toLocaleString()} of ${m.total.toLocaleString()}
         <span class="bar"><i style="width:${m.total ? (m.done / m.total) * 100 : 0}%"></i></span></p>` : '<p>All files are encrypted.</p>'}
       <form data-sec="passphrase"><input type="password" name="old" autocomplete="current-password" placeholder="Current passphrase">
