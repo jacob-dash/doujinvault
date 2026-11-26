@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "DoujinVault",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Save nhentai galleries and YouTube / xvideos videos to your local DoujinVault archive.",
   "icons": { "48": "icon.svg", "96": "icon.svg" },
   "browser_specific_settings": {
@@ -17,7 +17,7 @@
   "content_scripts": [
     {
       "matches": ["*://nhentai.net/*"],
-      "js": ["nh.js"],
+      "js": ["age.js", "nh.js"],
       "css": ["inject.css"],
       "run_at": "document_idle"
     },
