@@ -5,7 +5,7 @@ const setStatus = (text, bad = false) => { statusEl.textContent = text; statusEl
 
 async function refresh() {
   const s = await send({ type: 'stats' });
-  if (!s.ok) return setStatus('Not running - launch start.bat', true);
+  if (!s.ok) return setStatus(s.offline ? 'Not running - launch start.bat' : s.error, true);
   setStatus(`${s.galleries} doujinshi · ${s.videos} videos` + (s.pending ? ` · ${s.pending} downloading` : ''));
 }
 

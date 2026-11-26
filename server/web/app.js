@@ -28,8 +28,51 @@ async function api(path, opts) {
   const r = await fetch(BASE + '/api' + path, opts);
   const data = await r.json().catch(() => ({}));
   if (r.status === 401 && BASE) location.href = '/admin?next=' + enc(location.pathname);   // signed out of the host site
+  if (r.status === 423 && data.locked) { showLock(); throw Object.assign(new Error('locked'), { locked: true }); }
   if (!r.ok) throw Object.assign(new Error(data.error || r.statusText), { status: r.status });
   return data;
+}
+
+/* ------------------------------------------------------------ lock screen */
+
+let lockShown = false;
+function showLock(message = '') {
+  if (lockShown) return;
+  lockShown = true;
+  clearTimeout(pollTimer);
+  keyHandler = null;
+  document.documentElement.classList.remove('reading');
+  setTitle('Locked');
+  content.innerHTML = `<div class="container add-box lock-box">
+      <h2>&#128274; Vault locked</h2>
+      <p>Everything is stored encrypted. Enter your passphrase to open it.</p>
+      <form id="unlock-form"><input type="password" id="unlock-pw" autocomplete="current-password" placeholder="Passphrase" autofocus>
+      <button class="btn btn-primary" type="submit">Unlock</button></form>
+      <p class="result" id="unlock-msg">${esc(message)}</p></div>`;
+  const form = document.getElementById('unlock-form');
+  const msg = document.getElementById('unlock-msg');
+  document.getElementById('unlock-pw').focus();
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const pw = document.getElementById('unlock-pw');
+    if (!pw.value) return;
+    msg.textContent = 'Unlocking…';
+    try {
+      await post('/vault/unlock', { passphrase: pw.value });
+    } catch (err) {
+      pw.value = '';
+      msg.textContent = err.status === 403 ? 'Wrong passphrase.' : (err.status >= 500 || !err.status) ? 'The vault is restarting - try again in a few seconds.' : err.message;
+      return;
+    }
+    lockShown = false;
+    render();
+  });
+}
+
+async function lockNow() {
+  try { await post('/vault/lock'); } catch (e) { /* already going down */ }
+  lockShown = false;
+  showLock('Locked. The vault restarts in a few seconds.');
 }
 const post = (path, body) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
 
@@ -102,6 +145,7 @@ async function refreshBadge() {
     const b = document.getElementById('pending-badge');
     b.hidden = !s.pending;
     b.textContent = s.pending;
+    document.getElementById('menu-lock').hidden = s.mode !== 'unlocked';
   } catch (e) { /* server restarting */ }
 }
 
@@ -345,8 +389,8 @@ async function queuePage() {
   const active = document.activeElement;
   const typing = active && active.id === 'add-input';
   if (typing) draft = active.value;
-  const data = await api('/queue');
-  const failed = [...data.galleries, ...data.videos].filter((x) => x.status === 'error').length;
+  const [data, vs] = await Promise.all([api('/queue'), api('/vault/state')]);
+  const failed =[...data.galleries, ...data.videos].filter((x) => x.status === 'error').length;
   const rows = [
     ...data.galleries.map((g) => {
       const pct = g.num_pages ? (g.pages_done / g.num_pages) * 100 : 0;
@@ -359,7 +403,7 @@ async function queuePage() {
         <td style="white-space:nowrap;text-align:right">${v.status === 'error' ? `<button class="btn btn-secondary btn-thin" data-save="${esc(v.url)}">Retry</button> ` : ''}<button class="btn btn-secondary btn-thin" data-del="videos/${v.id}">Remove</button></td></tr>`),
   ];
   return {
-    html: `<div class="container add-box">
+    html: `${vs.mode === 'plain' ? securityBox(vs) : ''}<div class="container add-box">
         <h2>Add</h2>
         <p>nhentai links or gallery IDs, YouTube and xvideos links - one per line.</p>
         <textarea id="add-input" spellcheck="false" placeholder="https://nhentai.net/g/123456/&#10;123457&#10;https://www.youtube.com/watch?v=...">${esc(draft)}</textarea>
@@ -367,9 +411,11 @@ async function queuePage() {
       </div>
       <div class="container add-box"><div class="queue-head"><h2>Downloads</h2>${failed ? `<button class="btn btn-secondary btn-thin" data-clear-failed="${failed}">${icon('trash')}Remove failed (${failed})</button>` : ''}</div>
         ${rows.length ? `<table class="queue">${rows.join('')}</table>` : '<p style="margin:6px 0 0">Nothing in progress.</p>'}
-      </div>`,
+      </div>
+      ${vs.mode === 'plain' ? '' : securityBox(vs)}`,
     pending: true,   // keep this page live
     after() {
+      securityEvents();
       const input = document.getElementById('add-input');
       if (typing) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
       input.addEventListener('input', () => { draft = input.value; });
@@ -386,6 +432,50 @@ async function queuePage() {
     },
     keepScroll: true,
   };
+}
+
+let securityMsg = '';
+
+function securityBox(vs) {
+  const msg = `<p class="result" id="sec-msg">${esc(securityMsg)}</p>`;
+  if (vs.mode === 'plain') {
+    return `<div class="container add-box security"><h2>Encryption: off</h2>
+      <p>Encrypt every saved page, video and the index with a passphrase. While the vault runs it decrypts in memory only;
+      after a restart or <b>Lock</b> nothing can be read until the passphrase is entered again.
+      <b>If you forget the passphrase, nothing can recover the vault.</b></p>
+      <form data-sec="encrypt"><input type="password" name="a" autocomplete="new-password" placeholder="New passphrase (8+ characters)">
+      <input type="password" name="b" autocomplete="new-password" placeholder="Same again">
+      <button class="btn btn-primary" type="submit">Encrypt vault</button></form>${msg}</div>`;
+  }
+  const m = vs.migrate;
+  return `<div class="container add-box security"><div class="queue-head"><h2>Encryption: on</h2>
+      <button class="btn btn-secondary btn-thin" data-lock>&#128274; Lock now</button></div>
+      ${m ? `<p>Encrypting existing files: ${m.done.toLocaleString()} of ${m.total.toLocaleString()}
+        <span class="bar"><i style="width:${m.total ? (m.done / m.total) * 100 : 0}%"></i></span></p>` : '<p>All files are encrypted.</p>'}
+      <form data-sec="passphrase"><input type="password" name="old" autocomplete="current-password" placeholder="Current passphrase">
+      <input type="password" name="a" autocomplete="new-password" placeholder="New passphrase">
+      <input type="password" name="b" autocomplete="new-password" placeholder="Same again">
+      <button class="btn btn-secondary" type="submit">Change passphrase</button></form>${msg}</div>`;
+}
+
+function securityEvents() {
+  content.querySelectorAll('form[data-sec]').forEach((f) => f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const out = document.getElementById('sec-msg');
+    if (f.a.value !== f.b.value) { out.textContent = 'The two new passphrases differ.'; return; }
+    if (f.a.value.length < 8) { out.textContent = 'Use at least 8 characters.'; return; }
+    const encrypt = f.dataset.sec === 'encrypt';
+    if (encrypt && !confirm('Encrypt the vault now? Write the passphrase down somewhere safe first: without it the vault cannot be opened.')) return;
+    out.textContent = encrypt ? 'Encrypting the index…' : 'Changing…';
+    try {
+      await post('/vault/' + f.dataset.sec, encrypt ? { passphrase: f.a.value } : { passphrase: f.old.value, new: f.a.value });
+      securityMsg = encrypt ? 'Encrypted. Existing files are being converted in the background; the vault stays usable.' : 'Passphrase changed.';
+    } catch (err) {
+      securityMsg = err.message;
+    }
+    f.reset();
+    render();
+  }));
 }
 
 /* ----------------------------------------------------------------- router */
@@ -419,9 +509,10 @@ async function render(isPoll = false) {
     view = match ? await match[1](...match[0].slice(1))
       : { html: '<div class="container index-container"><h1>404 - Not Found</h1><div class="empty"><a href="/">Return home</a></div></div>' };
   } catch (e) {
-    view = { html: `<div class="container index-container"><h1>Something went wrong</h1><div class="empty">${esc(e.message)}</div></div>`, pending: true };
+    if (e.locked) return;
+    view = { html:`<div class="container index-container"><h1>Something went wrong</h1><div class="empty">${esc(e.message)}</div></div>`, pending: true };
   }
-  if (token !== renderToken || !view) return;
+  if (token !== renderToken || !view || lockShown) return;
   // Don't yank the page out from under an open video or text selection during background polls.
   const focused = document.activeElement;
   const typing = focused && content.contains(focused) && focused.matches('input, textarea');
@@ -459,6 +550,10 @@ document.addEventListener('click', async (e) => {
     await api('/' + el.dataset.del, { method: 'DELETE' });
     delete readerCache[el.dataset.del.split('/')[1]];
     return el.dataset.back ? navigate(el.dataset.back) : render();
+  }
+  if (el.hasAttribute('data-lock')) {
+    e.preventDefault();
+    return lockNow();
   }
   if (el.dataset.clearFailed) {
     const n = el.dataset.clearFailed;

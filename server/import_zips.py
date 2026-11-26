@@ -195,6 +195,8 @@ def main():
     if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+    if (DATA / "vault.key.json").exists():
+        sys.exit("The vault is encrypted. This one-time import only works on an unencrypted vault.")
     if not (DATA / "vault.db").exists():
         sys.exit(f"No vault found at {DATA}. Start the vault once first.")
     db = sqlite3.connect(DATA / "vault.db", timeout=60)

@@ -6,6 +6,12 @@ Everything is stored under ../data (override with the VAULT_DATA env var):
     data/vault.db                    sqlite index
     data/galleries/<id>/<files>      pages, page thumbnails, cover
     data/videos/<id>/video.*         video, thumbnail, yt-dlp info json
+
+Once encrypted (see vaultcrypt.py) the layout is instead:
+
+    data/vault.key.json              the data key, wrapped by your passphrase
+    data/vault.db.enc                the index; while unlocked it lives in memory only
+    data/store/<hmac>/<hmac>         every gallery and video file, AES-256-GCM
 """
 import html
 import json
@@ -27,6 +33,8 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import vaultcrypt
+
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("VAULT_PORT", "8765"))
 # Short name: with "127.0.0.2 vault" in the hosts file, http://vault/ opens the library.
@@ -41,6 +49,12 @@ WEB = ROOT / "web"
 DATA = Path(os.environ.get("VAULT_DATA", ROOT.parent / "data")).resolve()
 GALLERIES = DATA / "galleries"
 VIDEOS = DATA / "videos"
+DB_FILE = DATA / "vault.db"
+KEY_FILE = DATA / "vault.key.json"
+DB_ENC = DATA / "vault.db.enc"
+STORE = DATA / "store"
+TMP = DATA / "tmp"          # yt-dlp works here; emptied on every start
+LOCK_EXIT = 75              # exit code after "Lock": start.bat starts the vault again
 
 NH_API = "https://nhentai.net/api/v2"
 USER_AGENT = "DoujinVault/0.1 (personal offline archive)"
@@ -103,15 +117,237 @@ CREATE TABLE IF NOT EXISTS videos(
 """
 
 
+# "plain": not encrypted (as before). "locked": encrypted, waiting for the passphrase. "unlocked": running.
+state = {"mode": "plain", "migrate": None}
+_save_lock = threading.Lock()
+_unlock_lock = threading.Lock()
+
+
 def db_init():
     global _db
     DATA.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(TMP, ignore_errors=True)
+    TMP.mkdir()
+    if KEY_FILE.exists():
+        state["mode"] = "locked"
+        return
     GALLERIES.mkdir(exist_ok=True)
     VIDEOS.mkdir(exist_ok=True)
-    _db = sqlite3.connect(DATA / "vault.db", check_same_thread=False)
+    _db = sqlite3.connect(DB_FILE, check_same_thread=False)
     _db.row_factory = sqlite3.Row
     _db.executescript(SCHEMA)
     _db.commit()
+
+
+def _memory_db(src=None, blob=None):
+    db = sqlite3.connect(":memory:", check_same_thread=False)
+    if blob is not None:
+        db.deserialize(blob)
+    elif src is not None:
+        src.backup(db)
+    db.row_factory = sqlite3.Row
+    db.executescript(SCHEMA)
+    db.commit()
+    return db
+
+
+def save_db():
+    """Write the in-memory index to disk, encrypted. Cheap enough to run every few seconds."""
+    if state["mode"] != "unlocked":
+        return
+    with _save_lock:
+        with _db_lock:
+            data = _db.serialize()
+            state["saved_changes"] = _db.total_changes
+        vaultcrypt.write_atomic(DB_ENC, store.cipher.seal(data))
+
+
+def db_saver():
+    while True:
+        time.sleep(2)
+        try:
+            if _db.total_changes != state.get("saved_changes"):
+                save_db()
+        except Exception as e:
+            print(f"Could not save the index: {e}")
+
+
+def _delete_plain_db():
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        try:
+            (DATA / f"vault.db{suffix}").unlink()
+        except FileNotFoundError:
+            pass
+
+
+def unlock(passphrase):
+    global _db
+    with _unlock_lock:
+        if state["mode"] != "locked":
+            return
+        try:
+            key = vaultcrypt.open_keyfile(KEY_FILE, passphrase)
+        except vaultcrypt.WrongPassphrase:
+            time.sleep(1)           # slows guessing down further (scrypt already costs ~0.5 s a try)
+            raise
+        cipher = vaultcrypt.Cipher(key)
+        if DB_ENC.exists():
+            db = _memory_db(blob=cipher.open_blob(DB_ENC.read_bytes()))
+        elif DB_FILE.exists():      # encryption was interrupted before the index was converted
+            src = sqlite3.connect(DB_FILE)
+            db = _memory_db(src=src)
+            src.close()
+        else:
+            db = _memory_db()
+        _db, store.cipher = db, cipher
+        state["mode"] = "unlocked"
+        save_db()
+        _delete_plain_db()
+        start_engine()
+
+
+def encrypt_vault(passphrase):
+    """First-time encryption of a plain vault: the index right away, the files in the background."""
+    global _db
+    with _unlock_lock:
+        if state["mode"] != "plain":
+            raise RuntimeError("The vault is already encrypted")
+        key = vaultcrypt.create_keyfile(KEY_FILE, passphrase)
+        with _db_lock:
+            old, _db = _db, _memory_db(src=_db)
+            store.cipher = vaultcrypt.Cipher(key)
+            state["mode"] = "unlocked"
+            old.close()
+        save_db()
+        _delete_plain_db()
+        threading.Thread(target=db_saver, daemon=True).start()
+        threading.Thread(target=migrate_files, daemon=True).start()
+
+
+def migrate_files():
+    """Encrypt files still in the old plain folders, one at a time, removing each plain copy once its
+    encrypted copy is safely on disk. Safe to interrupt: it carries on at the next unlock."""
+    work = [(kind, d) for kind, root in (("galleries", GALLERIES), ("videos", VIDEOS)) if root.is_dir()
+            for d in root.iterdir() if d.is_dir() and d.name.isdigit()]
+    if not work:
+        return
+    total = sum(1 for _, d in work for f in d.iterdir() if f.is_file())
+    state["migrate"] = {"done": 0, "total": total}
+    for kind, d in work:
+        rid = int(d.name)
+        for f in list(d.iterdir()):
+            if not f.is_file():
+                continue
+            if not f.name.endswith(".part"):
+                target = store.edir(kind, rid)
+                target.mkdir(parents=True, exist_ok=True)
+                dest = target / store.cipher.name(f.name)
+                if not dest.exists():
+                    store.cipher.write_file(dest, vaultcrypt.file_chunks(f))
+            try:
+                f.unlink()
+            except OSError:
+                pass
+            state["migrate"]["done"] += 1
+        try:
+            d.rmdir()
+        except OSError:
+            pass
+    for root in (GALLERIES, VIDEOS):
+        try:
+            root.rmdir()
+        except OSError:
+            pass
+    state["migrate"] = None
+
+
+def change_passphrase(old, new):
+    with _unlock_lock:
+        vaultcrypt.rewrap_keyfile(KEY_FILE, old, new)
+
+
+def lock_and_restart():
+    """Lock: save, stop downloads, and end the process so the key leaves memory with it.
+    start.bat starts the vault again, which comes back locked."""
+    save_db()
+    for p in list(_procs):
+        try:
+            p.kill()
+        except OSError:
+            pass
+    os._exit(LOCK_EXIT)
+
+
+# ------------------------------------------------------------------- file store
+
+class Store:
+    """Gallery and video files. Plain: data/<kind>/<id>/<name>. Encrypted: data/store/<hmac>/<hmac>, where
+    files not yet moved over by migrate_files() are still read from the plain folders."""
+    cipher = None
+
+    def legacy(self, kind, rid, name=None):
+        d = DATA / kind / str(rid)
+        return d / name if name else d
+
+    def edir(self, kind, rid):
+        return STORE / self.cipher.name(f"{kind}/{rid}")
+
+    def epath(self, kind, rid, name):
+        return self.edir(kind, rid) / self.cipher.name(name)
+
+    def exists(self, kind, rid, name):
+        if self.cipher and self.epath(kind, rid, name).is_file():
+            return True
+        p = self.legacy(kind, rid, name)
+        return p.is_file() and p.stat().st_size > 0
+
+    def write(self, kind, rid, name, data):
+        if self.cipher:
+            self.edir(kind, rid).mkdir(parents=True, exist_ok=True)
+            self.cipher.write_file(self.epath(kind, rid, name), [data])
+        else:
+            self.legacy(kind, rid).mkdir(parents=True, exist_ok=True)
+            vaultcrypt.write_atomic(self.legacy(kind, rid, name), data)
+
+    def put_file(self, kind, rid, name, src):
+        """Move a finished file (from TMP) into the store."""
+        if self.cipher:
+            self.edir(kind, rid).mkdir(parents=True, exist_ok=True)
+            self.cipher.write_file(self.epath(kind, rid, name), vaultcrypt.file_chunks(src))
+            src.unlink()
+        else:
+            self.legacy(kind, rid).mkdir(parents=True, exist_ok=True)
+            os.replace(src, self.legacy(kind, rid, name))
+
+    def open(self, kind, rid, name):
+        """(size, read(start, length) -> chunks), or None."""
+        if self.cipher:
+            p = self.epath(kind, rid, name)
+            if p.is_file():
+                return vaultcrypt.plain_size(p.stat().st_size), lambda s, n: self.cipher.read_file(p, s, n)
+        p = self.legacy(kind, rid, name)
+        if p.is_file():
+            return p.stat().st_size, lambda s, n: _plain_range(p, s, n)
+        return None
+
+    def remove(self, kind, rid):
+        if self.cipher:
+            shutil.rmtree(self.edir(kind, rid), ignore_errors=True)
+        shutil.rmtree(self.legacy(kind, rid), ignore_errors=True)
+
+
+def _plain_range(path, start, length):
+    with open(path, "rb") as f:
+        f.seek(start)
+        while length > 0:
+            chunk = f.read(min(256 * 1024, length))
+            if not chunk:
+                return
+            length -= len(chunk)
+            yield chunk
+
+
+store = Store()
 
 
 def q(sql, args=()):
@@ -171,9 +407,10 @@ def cdn():
     return _cdn
 
 
-def fetch_file(servers, path, dest, seed=0):
-    """Download servers[i]/path to dest, rotating servers on failure. Skips existing files."""
-    if dest.exists() and dest.stat().st_size > 0:
+def fetch_file(servers, path, gid, seed=0):
+    """Download servers[i]/path into the gallery's files, rotating servers on failure. Skips existing files."""
+    name = path.rsplit("/", 1)[-1]
+    if store.exists("galleries", gid, name):
         return
     last = None
     for attempt in range(5):
@@ -182,9 +419,7 @@ def fetch_file(servers, path, dest, seed=0):
             data = http_get(f"{base}/{path}")
             if not data:
                 raise RuntimeError("empty response")
-            tmp = dest.with_name(dest.name + ".part")
-            tmp.write_bytes(data)
-            tmp.replace(dest)
+            store.write("galleries", gid, name, data)
             return
         except urllib.error.HTTPError as e:
             last = e
@@ -263,17 +498,14 @@ def archive_gallery(gid):
             raise
         m = json.loads(row["raw_json"])
     store_gallery_meta(gid, m)
-    d = GALLERIES / str(gid)
-    d.mkdir(parents=True, exist_ok=True)
     servers = cdn()
-    name = lambda p: d / p.rsplit("/", 1)[-1]
     done = {"n": 0}
     lock = threading.Lock()
     errors = []
 
     def job(kind, path, number):
         try:
-            fetch_file(servers[kind], path, name(path), seed=number)
+            fetch_file(servers[kind], path, gid, seed=number)
             if kind == "image":
                 with lock:
                     done["n"] += 1
@@ -365,6 +597,7 @@ def enqueue_video(url):
     return vid, "queued"
 
 
+_procs = set()   # running yt-dlp processes, stopped on Lock
 BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
 MEDIA_EXT = (".mp4", ".webm", ".mkv", ".mov", ".m4v")
 
@@ -380,19 +613,23 @@ def run_ytdlp(vid, d, target, extra=()):
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                             encoding="utf-8", errors="replace", creationflags=flags)
+    _procs.add(proc)
     tail, last = [], 0
-    for line in proc.stdout:
-        line = line.strip()
-        if not line:
-            continue
-        m = re.match(r"\[download\]\s+([\d.]+)%", line)
-        if m:
-            if time.time() - last > 1:
-                last = time.time()
-                x("UPDATE videos SET progress=? WHERE id=?", (float(m.group(1)), vid))
-        else:
-            tail = (tail + [line])[-12:]
-    proc.wait()
+    try:
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            m = re.match(r"\[download\]\s+([\d.]+)%", line)
+            if m:
+                if time.time() - last > 1:
+                    last = time.time()
+                    x("UPDATE videos SET progress=? WHERE id=?", (float(m.group(1)), vid))
+            else:
+                tail = (tail + [line])[-12:]
+        proc.wait()
+    finally:
+        _procs.discard(proc)
     media = [f for f in d.glob("video.*") if f.suffix.lower() in MEDIA_EXT] if proc.returncode == 0 else []
     return media, tail
 
@@ -451,9 +688,18 @@ def archive_video(vid):
     row = q1("SELECT url FROM videos WHERE id=?", (vid,))
     if not row:
         return
-    d = VIDEOS / str(vid)
+    # yt-dlp needs real files to merge into, so it works in TMP; the result is then moved (encrypted, if the
+    # vault is) into the store, and TMP is emptied again.
+    d = TMP / f"v{vid}"
     d.mkdir(parents=True, exist_ok=True)
     x("UPDATE videos SET status='downloading', error=NULL WHERE id=?", (vid,))
+    try:
+        _archive_video(vid, row, d)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _archive_video(vid, row, d):
     override = {}
     media, tail = run_ytdlp(vid, d, row["url"])
     if not media and "xvideos." in row["url"]:
@@ -476,9 +722,13 @@ def archive_video(vid):
     if override.get("thumb_bytes"):
         thumb.write_bytes(override.pop("thumb_bytes"))
     info.update({k: v for k, v in override.items() if v})
+    has_thumb = thumb.exists()
+    for f in (media[0], thumb, info_file):
+        if f.exists():
+            store.put_file("videos", vid, f.name, f)
     x("""UPDATE videos SET status='complete', progress=100, file=?, thumb_file=?, title=?, uploader=?,
          duration=?, upload_date=?, ext_id=?, site=?, tags=?, description=? WHERE id=?""",
-      (media[0].name, thumb.name if thumb.exists() else None, info.get("title") or row["url"],
+      (media[0].name, thumb.name if has_thumb else None, info.get("title") or row["url"],
        info.get("uploader") or info.get("channel"), int(info.get("duration") or 0),
        info.get("upload_date"), info.get("id"),
        (info.get("extractor_key") or site_of(row["url"])).lower(),
@@ -677,7 +927,7 @@ def status_view(p):
 
 
 def stats_view():
-    return {"galleries": q1("SELECT COUNT(*) c FROM galleries WHERE status='complete'")["c"],
+    return {"mode": state["mode"], "galleries": q1("SELECT COUNT(*) c FROM galleries WHERE status='complete'")["c"],
             "videos": q1("SELECT COUNT(*) c FROM videos WHERE status='complete'")["c"],
             "pending": q1("SELECT (SELECT COUNT(*) FROM galleries WHERE status IN ('queued','downloading'))"
                           " + (SELECT COUNT(*) FROM videos WHERE status IN ('queued','downloading')) c")["c"]}
@@ -702,10 +952,17 @@ def remove_failed():
             _db.execute("DELETE FROM videos WHERE id=? AND status='error'", (vid,))
         _db.commit()
     for gid in gids:
-        shutil.rmtree(GALLERIES / str(gid), ignore_errors=True)
+        store.remove("galleries", gid)
     for vid in vids:
-        shutil.rmtree(VIDEOS / str(vid), ignore_errors=True)
+        store.remove("videos", vid)
     return {"galleries": len(gids), "videos": len(vids)}
+
+
+LOCKED = {"error": "The vault is locked", "locked": True}
+
+
+def vault_state():
+    return {"mode": state["mode"], "migrate": state["migrate"]}
 
 
 # ---------------------------------------------------------------- http handler
@@ -736,46 +993,44 @@ class Handler(BaseHTTPRequestHandler):
     def send_file(self, path, cache="no-cache"):
         try:
             size = path.stat().st_size
-            f = open(path, "rb")
         except OSError:
             return self.send_json({"error": "not found"}, 404)
-        with f:
-            start, end, code = 0, size - 1, 200
-            m = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range", ""))
-            if m and (m.group(1) or m.group(2)):
-                if m.group(1):
-                    start = int(m.group(1))
-                    end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
-                else:
-                    start = max(size - int(m.group(2)), 0)
-                if start > end or start >= size:
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{size}")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                code = 206
-            length = end - start + 1
-            self.send_response(code)
-            self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
-            self.send_header("Content-Length", str(length))
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Cache-Control", cache)
-            if code == 206:
-                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-            self.end_headers()
-            if self.command == "HEAD":
+        return self.send_stream(path.name, size, lambda s, n: _plain_range(path, s, n), cache)
+
+    def send_stream(self, name, size, read, cache):
+        start, end, code = 0, size - 1, 200
+        m = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range", ""))
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+            else:
+                start = max(size - int(m.group(2)), 0)
+            if start > end or start >= size:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
                 return
-            f.seek(start)
-            try:
-                while length > 0:
-                    chunk = f.read(min(256 * 1024, length))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    length -= len(chunk)
-            except (ConnectionError, OSError):
-                self.close_connection = True
+            code = 206
+        length = end - start + 1
+        self.send_response(code)
+        self.send_header("Content-Type", mimetypes.guess_type(name)[0] or "application/octet-stream")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", cache)
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        if self.command == "HEAD" or length == 0:
+            return
+        try:
+            for chunk in read(start, length):
+                self.wfile.write(chunk)
+        except (ConnectionError, OSError):
+            self.close_connection = True
+        except Exception:       # damaged file: cut the response short rather than send wrong bytes
+            self.close_connection = True
 
     def allowed(self):
         """Only this machine's browser / the extension may talk to us (blocks CSRF + DNS rebinding)."""
@@ -824,13 +1079,23 @@ class Handler(BaseHTTPRequestHandler):
         body = self.body_json() if method in ("POST", "DELETE") else {}
 
         if path.startswith("/media/"):
-            target = (DATA / path[len("/media/"):]).resolve()
-            if DATA not in target.parents or target.name == "vault.db":
-                return self.send_json({"error": "forbidden"}, 403)
-            return self.send_file(target, "private, max-age=86400")
+            if state["mode"] == "locked":
+                return self.send_json(LOCKED, 423)
+            m = re.fullmatch(r"/media/(galleries|videos)/(\d+)/([\w][\w.\-]*)", path)
+            found = m and store.open(m[1], int(m[2]), m[3])
+            if not found:
+                return self.send_json({"error": "not found"}, 404)
+            # Encrypted: never let the browser keep decrypted copies in its disk cache.
+            cache = "no-store" if store.cipher else "private, max-age=86400"
+            return self.send_stream(m[3], *found, cache)
 
         if path.startswith("/api/"):
-            return self.api(method, path[5:].strip("/").split("/"), p, body)
+            parts = path[5:].strip("/").split("/")
+            if parts[0] == "vault":
+                return self.vault_api(method, parts[1:], body)
+            if state["mode"] == "locked":
+                return self.send_json(LOCKED, 423)
+            return self.api(method, parts, p, body)
 
         if method != "GET":
             return self.send_json({"error": "not found"}, 404)
@@ -883,9 +1148,45 @@ class Handler(BaseHTTPRequestHandler):
                     x("DELETE FROM pages WHERE gallery_id=?", (rid,))
                     x("DELETE FROM gallery_tags WHERE gallery_id=?", (rid,))
                 x(f"DELETE FROM {head} WHERE id=?", (rid,))
-                shutil.rmtree((GALLERIES if head == "galleries" else VIDEOS) / str(rid), ignore_errors=True)
+                store.remove(head, rid)
                 return self.send_json({"deleted": True})
         return self.send_json({"error": "not found"}, 404)
+
+    def vault_api(self, method, parts, body):
+        """Encryption: state, first-time setup, unlock, lock, passphrase change."""
+        if method == "GET" and parts == ["state"]:
+            return self.send_json(vault_state())
+        if method != "POST" or len(parts) != 1:
+            return self.send_json({"error": "not found"}, 404)
+        pw = body.get("passphrase")
+        try:
+            if parts[0] == "unlock":
+                if not isinstance(pw, str) or not pw:
+                    return self.send_json({"error": "Enter your passphrase"}, 400)
+                unlock(pw)
+            elif parts[0] == "encrypt":
+                if not isinstance(pw, str) or len(pw) < 8:
+                    return self.send_json({"error": "Use a passphrase of at least 8 characters"}, 400)
+                encrypt_vault(pw)
+            elif parts[0] == "passphrase":
+                new = body.get("new")
+                if state["mode"] != "unlocked":
+                    return self.send_json({"error": "Unlock the vault first"}, 400)
+                if not isinstance(pw, str) or not isinstance(new, str) or len(new) < 8:
+                    return self.send_json({"error": "Use a new passphrase of at least 8 characters"}, 400)
+                change_passphrase(pw, new)
+            elif parts[0] == "lock":
+                if state["mode"] != "unlocked":
+                    return self.send_json(vault_state())
+                self.send_json({"mode": "locked", "migrate": None})
+                self.wfile.flush()
+                threading.Timer(0.3, lock_and_restart).start()
+                return
+            else:
+                return self.send_json({"error": "not found"}, 404)
+        except vaultcrypt.WrongPassphrase:
+            return self.send_json({"error": "Wrong passphrase"}, 403)
+        return self.send_json(vault_state())
 
     def handle_one(self):
         try:
@@ -941,9 +1242,9 @@ def serve_alias():
     threading.Thread(target=plain.serve_forever, daemon=True).start()
 
 
-def main():
-    db_init()
-    # Resume anything interrupted by a previous shutdown.
+def start_engine():
+    """Resume anything interrupted by a previous shutdown and start the download workers.
+    Runs at start-up for a plain vault, and at unlock for an encrypted one."""
     for r in q("SELECT id FROM galleries WHERE status IN ('queued','downloading') ORDER BY saved_at"):
         with _pending_lock:
             _pending_g.add(r["id"])
@@ -954,11 +1255,28 @@ def main():
         video_q.put(r["id"])
     threading.Thread(target=gallery_worker, daemon=True).start()
     threading.Thread(target=video_worker, daemon=True).start()
+    if state["mode"] == "unlocked":
+        threading.Thread(target=db_saver, daemon=True).start()
+        threading.Thread(target=migrate_files, daemon=True).start()
+
+
+def main():
+    db_init()
+    if state["mode"] == "plain":
+        start_engine()
     # On Windows "reuse address" would let a second copy bind the same port and share the database.
     ThreadingHTTPServer.allow_reuse_address = os.name != "nt"
-    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    srv = None
+    for _ in range(20):         # after Lock the previous process may still be letting go of the port
+        try:
+            srv = ThreadingHTTPServer((HOST, PORT), Handler)
+            break
+        except OSError:
+            time.sleep(0.5)
+    if srv is None:
+        sys.exit(f"Port {PORT} is in use - is the vault already running?")
     srv.daemon_threads = True
-    print(f"DoujinVault running at http://{HOST}:{PORT}/   (data: {DATA})")
+    print(f"DoujinVault running at http://{HOST}:{PORT}/   (data: {DATA}, {state['mode']})")
     if ALIAS:
         try:
             serve_alias()

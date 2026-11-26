@@ -198,6 +198,8 @@ def main():
     a = ap.parse_args()
     if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if vault.KEY_FILE.exists():
+        sys.exit("The vault is encrypted. This one-time matcher only works on an unencrypted vault.")
     db = sqlite3.connect(vault.DATA / "vault.db", timeout=60)
     db.row_factory = sqlite3.Row
     rows = db.execute(

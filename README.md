@@ -15,7 +15,7 @@ data/                YOUR ARCHIVE - created on first run; back this folder up
 ## Run
 
 Double-click `start.bat` and leave the window open. The library is at <http://127.0.0.1:8765/>.
-Requirements: Python 3.9+, and for videos `python -m pip install -U "yt-dlp[default]"` plus ffmpeg.
+Requirements: Python 3.11+ with `python -m pip install cryptography`, and for videos `python -m pip install -U "yt-dlp[default]"` plus ffmpeg.
 
 ## Install the addon in Mullvad Browser
 
@@ -80,7 +80,23 @@ Copy this whole folder (including `data` and `tls`), then run once:
     powershell -ExecutionPolicy Bypass -File setup-vault-name.ps1
 
 It adds the `vault` name to the hosts file and creates the certificate if `tls` did not come along, then tells
-you the one browser step that is left.
+you the one browser step that is left. An encrypted vault moves the same way and opens with the same
+passphrase.
+
+## Encryption
+
+On the Add page, **Encrypt vault** asks for a passphrase. After that, every page, video and the index are stored
+encrypted (AES-256-GCM, key from the passphrase via scrypt; even folder and file names are hidden). Files that
+were already there are converted in the background, and the vault stays usable meanwhile.
+
+While the vault runs it decrypts in memory only. Each time it starts (after a reboot)
+it shows a lock screen until the passphrase is entered. **Lock** in the menu does the same at once: it saves,
+stops the downloads and restarts the vault locked. The passphrase can be changed on the Add page.
+**There is no recovery: without the passphrase the data cannot be opened.**
+
+Limits: a video is plain on disk while yt-dlp downloads it (in `data/tmp`, emptied on every start), and the plain
+copies removed during encryption may linger in free disk space until it is overwritten (`cipher /w:C:\`
+wipes it). The two import tools below only work on an unencrypted vault.
 
 ## Importing zipped galleries
 

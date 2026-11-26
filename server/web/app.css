@@ -272,3 +272,16 @@ table.queue .btn { margin: 0 0 0 4px; }
 }
 .queue-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .queue-head .btn { margin: 0; display: inline-flex; align-items: center; gap: 4px; }
+
+/* ---- encryption: lock screen and settings ---- */
+nav .menu li[hidden] { display: none; }
+.lock-box { max-width: 420px; margin-top: 12vh; }
+.add-box form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 4px; }
+.add-box form input[type=password] {
+  flex: 1 1 160px; min-width: 0; height: 36px; padding: 0 10px; border: 0; border-radius: 3px;
+  background: var(--bg-input); color: var(--text); font-size: 14px;
+}
+.add-box form input[type=password]:hover, .add-box form input[type=password]:focus { background: var(--bg-hover); outline: none; }
+.add-box form .btn { margin: 0; }
+.add-box p.result { margin: 8px 0 0; min-height: 1em; }
+.security .bar { margin-left: 6px; vertical-align: middle; }
