@@ -51,6 +51,9 @@ Add-on -> `extension\manifest.json` (removed again when the browser closes).
 
 ## Security
 
+- An encrypted vault locks itself after an hour away from the PC: no keyboard or mouse input
+  anywhere in Windows (a long video watched hands-off counts as away). Set
+  `VAULT_IDLE_LOCK_MINUTES` to change the time, or `0` to turn it off.
 - The server listens on `127.0.0.1` only. Nothing on your network or the internet can reach it,
   whatever ports your router or firewall has open.
 - Only the vault's own pages and the addon may use it. Requests started by any other website
