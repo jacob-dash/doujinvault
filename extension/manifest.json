@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "name": "DoujinVault",
   "version": "0.1.2",
-  "description": "Save nhentai galleries and YouTube / xvideos videos to your local DoujinVault archive.",
+  "description": "Save doujinshi galleries and videos to your local DoujinVault archive with one click.",
   "icons": { "48": "icon.svg", "96": "icon.svg" },
   "browser_specific_settings": {
     "gecko": { "id": "doujinvault@local", "strict_min_version": "115.0" }
