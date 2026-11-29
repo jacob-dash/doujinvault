@@ -55,6 +55,12 @@ DB_ENC = DATA / "vault.db.enc"
 STORE = DATA / "store"
 TMP = DATA / "tmp"          # yt-dlp works here; emptied on every start
 LOCK_EXIT = 75              # exit code after "Lock": start.bat starts the vault again
+# An unlocked encrypted vault locks itself once you've been away this long: no keyboard or
+# mouse input anywhere on the PC (0 turns it off).
+IDLE_LOCK_SECONDS = float(os.environ.get("VAULT_IDLE_LOCK_MINUTES", "60")) * 60
+# Requests the pages and the addon repeat on their own; they don't count as you using the vault.
+# (Only used where Windows' idle time isn't available.)
+BACKGROUND_POLLS = {("GET", "status"), ("GET", "stats"), ("GET", "queue")}
 
 NH_API = "https://nhentai.net/api/v2"
 USER_AGENT = "DoujinVault/0.1 (personal offline archive)"
@@ -204,6 +210,7 @@ def unlock(passphrase):
         save_db()
         _delete_plain_db()
         start_engine()
+        start_idle_locker()
 
 
 def encrypt_vault(passphrase):
@@ -222,6 +229,7 @@ def encrypt_vault(passphrase):
         _delete_plain_db()
         threading.Thread(target=db_saver, daemon=True).start()
         threading.Thread(target=migrate_files, daemon=True).start()
+        start_idle_locker()
 
 
 def migrate_files():
@@ -264,6 +272,49 @@ def migrate_files():
 def change_passphrase(old, new):
     with _unlock_lock:
         vaultcrypt.rewrap_keyfile(KEY_FILE, old, new)
+
+
+_last_activity = [time.monotonic()]
+
+
+def touch():
+    _last_activity[0] = time.monotonic()
+
+
+def system_idle_seconds():
+    """Seconds since the last keyboard or mouse input on this PC (Windows), or None elsewhere."""
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    class LastInputInfo(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+    info = LastInputInfo(ctypes.sizeof(LastInputInfo), 0)
+    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+        return None
+    now = ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
+    return ((now - info.dwTime) & 0xFFFFFFFF) / 1000
+
+
+def away_seconds():
+    idle = system_idle_seconds()
+    return idle if idle is not None else time.monotonic() - _last_activity[0]
+
+
+def idle_locker():
+    """Lock once you've been away from keyboard and mouse for IDLE_LOCK_SECONDS."""
+    while True:
+        time.sleep(max(1.0, min(30.0, IDLE_LOCK_SECONDS / 4)))
+        if state["mode"] == "unlocked" and away_seconds() >= IDLE_LOCK_SECONDS:
+            print(f"Locked after {IDLE_LOCK_SECONDS / 60:g} minutes away from keyboard and mouse", flush=True)
+            lock_and_restart()
+
+
+def start_idle_locker():
+    touch()
+    if IDLE_LOCK_SECONDS > 0:
+        threading.Thread(target=idle_locker, daemon=True).start()
 
 
 def lock_and_restart():
@@ -962,7 +1013,7 @@ LOCKED = {"error": "The vault is locked", "locked": True}
 
 
 def vault_state():
-    return {"mode": state["mode"], "migrate": state["migrate"]}
+    return {"mode": state["mode"], "migrate": state["migrate"], "idle_lock_minutes": IDLE_LOCK_SECONDS / 60}
 
 
 # ---------------------------------------------------------------- http handler
@@ -1077,6 +1128,13 @@ class Handler(BaseHTTPRequestHandler):
         p = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
         method = "GET" if self.command == "HEAD" else self.command
         body = self.body_json() if method in ("POST", "DELETE") else {}
+
+        if path.startswith("/api/"):
+            first = path[5:].strip("/").split("/")[0]
+            if (method, first) not in BACKGROUND_POLLS and path.rstrip("/") != "/api/vault/state":
+                touch()
+        else:
+            touch()     # pages, pictures and video: reading and watching count as use
 
         if path.startswith("/media/"):
             if state["mode"] == "locked":

@@ -46,7 +46,7 @@ function showLock(message = '') {
   setTitle('Locked');
   content.innerHTML = `<div class="container add-box lock-box">
       <h2>${icon('lock')}Vault locked</h2>
-      <p>Everything is stored encrypted. Enter your passphrase to open it.</p>
+      <p>Everything is stored encrypted. Enter your passphrase to open it. It locks again after an hour away from your keyboard and mouse.</p>
       <form id="unlock-form"><input type="password" id="unlock-pw" autocomplete="current-password" placeholder="Passphrase" autofocus>
       <button class="btn btn-primary" type="submit">Unlock</button></form>
       <p class="result" id="unlock-msg">${esc(message)}</p></div>`;
