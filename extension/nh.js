@@ -5,6 +5,7 @@
   const send = (msg) => browser.runtime.sendMessage(msg).catch(() => ({ ok: false, offline: true }));
   let statuses = {};      // gallery id -> {status, done, total}
   let offline = false;
+  let locked = false;     // encrypted vault waiting for its passphrase: saving still works
   let scanTimer = null;
   let pollTimer = null;
 
@@ -14,7 +15,8 @@
   function label(id) {
     const s = statuses[id];
     if (offline) return { text: 'Vault offline', cls: 'dv-off', title: 'Start DoujinVault (start.bat) and try again' };
-    if (!s) return { text: 'Save to Vault', cls: '', title: 'Archive this gallery locally' };
+    if (s && s.status === 'inbox') return { text: 'Saved, downloads after unlock', cls: 'dv-busy', title: 'Added to the locked vault - it downloads once you unlock it' };
+    if (!s) return { text: 'Save to Vault', cls: '', title: locked ? 'The vault is locked - this is kept and downloads after you unlock' : 'Archive this gallery locally' };
     if (s.status === 'complete') return { text: 'In Vault', cls: 'dv-done', title: 'Saved - click to open your local copy' };
     if (s.status === 'error') return { text: 'Retry save', cls: 'dv-err', title: 'Download was incomplete - click to retry' };
     return { text: s.total ? `Saving ${s.done}/${s.total}` : 'Queued', cls: 'dv-busy', title: 'Archiving…' };
@@ -27,7 +29,7 @@
     if (s && s.status === 'complete') return send({ type: 'open', path: `/g/${id}/` });
     const r = await send({ type: 'save', input: String(id) });
     offline = !r.ok;
-    if (r.ok) statuses[id] = { status: 'queued', done: 0, total: 0 };
+    if (r.ok) statuses[id] = { status: r.locked ? 'inbox' : 'queued', done: 0, total: 0 };
     paint();
     poll();
   }
@@ -76,8 +78,10 @@
     const ids = [...new Set([...document.querySelectorAll('[data-dv-id]')].map((b) => b.dataset.dvId))];
     if (!ids.length) return;
     const r = await send({ type: 'status', params: { g: ids.slice(0, 200).join(',') } });
-    offline = !r.ok;
+    locked = Boolean(r.locked);
+    offline = !r.ok && !locked;
     if (r.ok) statuses = r.galleries;
+    if (locked) { paint(); pollTimer = setTimeout(poll, 30000); return; }
     paint();
     const busy = Object.values(statuses).some((s) => s.status === 'queued' || s.status === 'downloading');
     pollTimer = setTimeout(poll, busy ? 2500 : 30000);

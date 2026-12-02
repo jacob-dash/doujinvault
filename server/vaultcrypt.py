@@ -2,9 +2,13 @@
 
 Key:   a random 256-bit data key, kept on disk only wrapped (AES-GCM) by a key derived from your passphrase
        with scrypt (data/vault.key.json). Changing the passphrase only rewraps the key.
-Files: AES-256-GCM in 64 KiB chunks (the STREAM construction: nonce = random file prefix + last-chunk flag +
-       chunk counter), so any byte range - a video seek - decrypts without reading the rest of the file, and a
-       reordered, swapped or cut-short file fails to decrypt instead of returning wrong data.
+Files: AES-256-GCM in 64 KiB chunks (the STREAM construction: nonce = last-chunk flag + chunk counter), so any
+       byte range - a video seek - decrypts without reading the rest of the file, and a reordered or cut-short file
+       fails to decrypt instead of returning wrong data. Each file has its own key, derived from the data key and
+       a random 128-bit salt in its header, so nonces never repeat across files. Each file is also bound to its
+       place in the vault (gallery or video, number, file name), so files cannot be swapped with one another.
+       Files written before this (header "DVE1": one shared key, a 56-bit random nonce prefix, no binding) are
+       still read.
 Names: folders and file names are HMACs of the real ones, so the disk shows neither gallery numbers nor titles.
 """
 import base64
@@ -17,11 +21,16 @@ import struct
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-MAGIC = b"DVE1"
-PREFIX = 7
-HEADER = len(MAGIC) + PREFIX          # 11 bytes
+MAGIC = b"DVE2"                       # current format: magic + per-file salt
+SALT = 16
+HEADER = len(MAGIC) + SALT            # 20 bytes
+OLD_MAGIC = b"DVE1"                   # earlier format: magic + 7-byte nonce prefix, shared key
+OLD_HEADER = 11
 CHUNK = 64 * 1024                     # plaintext bytes per chunk
 TAG = 16
 SCRYPT = {"n": 2 ** 17, "r": 8, "p": 1}
@@ -76,10 +85,44 @@ def rewrap_keyfile(path, old, new):
     write_atomic(Path(path), json.dumps(doc, indent=1).encode())
 
 
+# ---- inbox: links added while the vault is locked. They are sealed to a public key (X25519 + HKDF + AES-GCM),
+# so a locked vault can take new links without the passphrase, and the disk never holds them readable. Only the
+# matching private key opens them, and that is kept sealed with the data key.
+def _inbox_key(shared, epub, pub):
+    return HKDF(hashes.SHA256(), 32, None, b"doujinvault inbox" + epub + pub).derive(shared)
+
+
+def inbox_public(priv):
+    return X25519PrivateKey.from_private_bytes(priv).public_key().public_bytes_raw()
+
+
+def new_inbox_keypair():
+    """(private, public) as raw 32-byte keys."""
+    priv = X25519PrivateKey.generate()
+    return priv.private_bytes_raw(), priv.public_key().public_bytes_raw()
+
+
+def seal_to(pub, data):
+    eph = X25519PrivateKey.generate()
+    epub = eph.public_key().public_bytes_raw()
+    nonce = secrets.token_bytes(12)
+    key = _inbox_key(eph.exchange(X25519PublicKey.from_public_bytes(pub)), epub, pub)
+    return epub + nonce + AESGCM(key).encrypt(nonce, data, None)
+
+
+def open_sealed(priv, blob):
+    sk = X25519PrivateKey.from_private_bytes(priv)
+    pub = sk.public_key().public_bytes_raw()
+    epub, nonce, body = blob[:32], blob[32:44], blob[44:]
+    key = _inbox_key(sk.exchange(X25519PublicKey.from_public_bytes(epub)), epub, pub)
+    return AESGCM(key).decrypt(nonce, body, None)
+
+
 class Cipher:
     def __init__(self, key):
         sub = lambda label: hmac.new(key, label, hashlib.sha256).digest()
-        self._aead = AESGCM(sub(b"files"))
+        self._files = sub(b"files")
+        self._aead = AESGCM(self._files)       # DVE1 files only
         self._names = sub(b"names")
 
     # -- names
@@ -87,64 +130,71 @@ class Cipher:
         return hmac.new(self._names, text.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
 
     # -- whole blobs / streams
-    def _nonce(self, prefix, i, last):
+    @staticmethod
+    def _nonce(prefix, i, last):
         return prefix + (b"\x01" if last else b"\x00") + struct.pack(">I", i)
 
-    def encrypt_chunks(self, chunks):
-        """chunks: iterable of plaintext pieces (any sizes). Yields the encrypted file, piece by piece."""
-        prefix = secrets.token_bytes(PREFIX)
-        yield MAGIC + prefix
+    def _file_aead(self, salt):
+        return AESGCM(hmac.new(self._files, b"file key" + salt, hashlib.sha256).digest())
+
+    def encrypt_chunks(self, chunks, aad=b""):
+        """chunks: iterable of plaintext pieces (any sizes). Yields the encrypted file, piece by piece.
+        aad names the file's place in the vault; reading it back needs the same value."""
+        salt = secrets.token_bytes(SALT)
+        aead, prefix = self._file_aead(salt), bytes(7)
+        yield MAGIC + salt
         buf, i = b"", 0
         for piece in chunks:
             buf += piece
             while len(buf) > CHUNK:           # strictly more: the final chunk must be held back for its flag
-                yield self._aead.encrypt(self._nonce(prefix, i, False), buf[:CHUNK], None)
+                yield aead.encrypt(self._nonce(prefix, i, False), buf[:CHUNK], aad)
                 buf, i = buf[CHUNK:], i + 1
-        yield self._aead.encrypt(self._nonce(prefix, i, True), buf, None)
+        yield aead.encrypt(self._nonce(prefix, i, True), buf, aad)
 
-    def seal(self, data):
-        return b"".join(self.encrypt_chunks([data]))
+    def seal(self, data, aad=b""):
+        return b"".join(self.encrypt_chunks([data], aad))
 
-    def open_blob(self, blob):
-        size = plain_size(len(blob))
-        return b"".join(self._chunks(lambda off, n: blob[off:off + n], len(blob), 0, size))
+    def open_blob(self, blob, aad=b""):
+        size = plain_size(len(blob), header_size(blob[:4]))
+        return b"".join(self._chunks(lambda off, n: blob[off:off + n], len(blob), 0, size, aad))
 
     # -- files
-    def write_file(self, path, chunks):
+    def write_file(self, path, chunks, aad=b""):
         """Encrypt to path atomically (a half-written file never takes the real name)."""
         path = Path(path)
         tmp = path.with_name(path.name + ".part")
         with open(tmp, "wb") as f:
-            for piece in self.encrypt_chunks(chunks):
+            for piece in self.encrypt_chunks(chunks, aad):
                 f.write(piece)
         os.replace(tmp, path)
 
-    def read_file(self, path, start=0, length=None):
+    def read_file(self, path, start=0, length=None, aad=b""):
         """Yields decrypted bytes [start, start+length) of an encrypted file."""
         with open(path, "rb") as f:
             total = os.fstat(f.fileno()).st_size
-            size = plain_size(total)
             if length is None:
-                length = size - start
+                length = plain_size(total, header_size(f.read(4))) - start
 
             def read(off, n):
                 f.seek(off)
                 return f.read(n)
-            yield from self._chunks(read, total, start, length)
+            yield from self._chunks(read, total, start, length, aad)
 
-    def _chunks(self, read, total, start, length):
-        if total < HEADER + TAG:
+    def _chunks(self, read, total, start, length, aad=b""):
+        hsize = header_size(read(0, 4))
+        if total < hsize + TAG:
             raise ValueError("not an encrypted vault file")
-        head = read(0, HEADER)
-        if head[:4] != MAGIC:
-            raise ValueError("not an encrypted vault file")
-        prefix = head[4:]
-        count = -(-(total - HEADER) // (CHUNK + TAG))
+        head = read(0, hsize)
+        if head[:4] == MAGIC:
+            aead, prefix = self._file_aead(head[4:]), bytes(7)
+        else:                                   # DVE1: shared key, prefix from the header, no binding
+            aead, prefix, aad = self._aead, head[4:], None
+        count = -(-(total - hsize) // (CHUNK + TAG))
         end = start + length
         i = start // CHUNK
         while i < count and i * CHUNK < end or (length == 0 and i == 0 and i < count):
-            ct = read(HEADER + i * (CHUNK + TAG), CHUNK + TAG)
-            pt = self._aead.decrypt(self._nonce(prefix, i, i == count - 1), ct, None)
+            ct = read(hsize + i * (CHUNK + TAG), CHUNK + TAG)
+            pt = aead.decrypt(self._nonce(prefix, i, i == count - 1), ct, aad)
             lo = max(start - i * CHUNK, 0)
             hi = min(end - i * CHUNK, len(pt))
             if hi > lo:
@@ -154,8 +204,21 @@ class Cipher:
             i += 1
 
 
-def plain_size(cipher_size):
-    body = cipher_size - HEADER
+def header_size(magic):
+    if magic == MAGIC:
+        return HEADER
+    if magic == OLD_MAGIC:
+        return OLD_HEADER
+    raise ValueError("not an encrypted vault file")
+
+
+def file_plain_size(path):
+    with open(path, "rb") as f:
+        return plain_size(os.fstat(f.fileno()).st_size, header_size(f.read(4)))
+
+
+def plain_size(cipher_size, header=HEADER):
+    body = cipher_size - header
     count = -(-body // (CHUNK + TAG))
     return body - count * TAG
 

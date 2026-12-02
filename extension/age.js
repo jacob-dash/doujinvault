@@ -1,7 +1,8 @@
 'use strict';
 // nhentai's "Are you 18 or older?" gate hides the whole page (and with it the Save to Vault button) until a date of
-// birth is entered. It is checked in the page only, and the answer is kept in an "age_verified" cookie. Mullvad
-// Browser clears cookies on every restart, so this answers the gate with the owner's date of birth each time.
+// birth is entered. It is checked in the page only, and the answer is kept in an "age_verified" cookie. Private
+// browsers clear cookies on every restart, so this answers the gate each time. Any adult date passes the check;
+// a fixed placeholder is used so no real date of birth is ever stored here.
 (() => {
   const BIRTHDAY = '1990-01-01';
   let started = false;

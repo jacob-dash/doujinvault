@@ -12,6 +12,8 @@ Once encrypted (see vaultcrypt.py) the layout is instead:
     data/vault.key.json              the data key, wrapped by your passphrase
     data/vault.db.enc                the index; while unlocked it lives in memory only
     data/store/<hmac>/<hmac>         every gallery and video file, AES-256-GCM
+    data/inbox.key.json              public key for links added while locked (its private half sealed)
+    data/inbox.enc                   links added while locked, sealed to that key; queued at the next unlock
 """
 import html
 import json
@@ -53,6 +55,10 @@ DB_FILE = DATA / "vault.db"
 KEY_FILE = DATA / "vault.key.json"
 DB_ENC = DATA / "vault.db.enc"
 STORE = DATA / "store"
+INBOX_KEY = DATA / "inbox.key.json"
+INBOX = DATA / "inbox.enc"
+DB_AAD = b"vault.db"        # what the index and the inbox's private key are bound to
+INBOX_AAD = b"inbox.key"
 TMP = DATA / "tmp"          # yt-dlp works here; emptied on every start
 LOCK_EXIT = 75              # exit code after "Lock": start.bat starts the vault again
 # An unlocked encrypted vault locks itself once you've been away this long: no keyboard or
@@ -165,7 +171,7 @@ def save_db():
         with _db_lock:
             data = _db.serialize()
             state["saved_changes"] = _db.total_changes
-        vaultcrypt.write_atomic(DB_ENC, store.cipher.seal(data))
+        vaultcrypt.write_atomic(DB_ENC, store.cipher.seal(data, DB_AAD))
 
 
 def db_saver():
@@ -198,7 +204,7 @@ def unlock(passphrase):
             raise
         cipher = vaultcrypt.Cipher(key)
         if DB_ENC.exists():
-            db = _memory_db(blob=cipher.open_blob(DB_ENC.read_bytes()))
+            db = _memory_db(blob=cipher.open_blob(DB_ENC.read_bytes(), DB_AAD))
         elif DB_FILE.exists():      # encryption was interrupted before the index was converted
             src = sqlite3.connect(DB_FILE)
             db = _memory_db(src=src)
@@ -209,7 +215,9 @@ def unlock(passphrase):
         state["mode"] = "unlocked"
         save_db()
         _delete_plain_db()
+        ensure_inbox_key()
         start_engine()
+        drain_inbox()
         start_idle_locker()
 
 
@@ -227,9 +235,103 @@ def encrypt_vault(passphrase):
             old.close()
         save_db()
         _delete_plain_db()
+        ensure_inbox_key()
         threading.Thread(target=db_saver, daemon=True).start()
         threading.Thread(target=migrate_files, daemon=True).start()
         start_idle_locker()
+
+
+# ---- adding while locked (see vaultcrypt.seal_to): the locked vault can seal new links but never read them back.
+_inbox_lock = threading.Lock()
+
+
+def ensure_inbox_key():
+    """Needs the data key, so it runs once unlocked. Made the first time; afterwards checked.
+
+    The public half has to sit on disk readable (a locked vault seals to it), so someone with access to the disk
+    could swap in their own and read what is added while locked. It can't be protected while locked, but the
+    swap is caught here at the next unlock: the public key must be the one that belongs to the sealed private
+    key. If it isn't, a new pair is made and the vault page shows a warning."""
+    try:
+        doc = json.loads(INBOX_KEY.read_text())
+    except (OSError, ValueError):
+        doc = None
+    if doc:
+        try:
+            priv = store.cipher.open_blob(vaultcrypt.unb64(doc["private"]), INBOX_AAD)
+            if vaultcrypt.inbox_public(priv) == vaultcrypt.unb64(doc["public"]):
+                return
+            state["warning"] = ("The key for links added while locked had been replaced on disk, so links added "
+                                "while the vault was locked may have been read by someone else. A new key was made.")
+        except Exception:
+            state["warning"] = "The key for links added while locked was damaged. A new key was made."
+        print(state["warning"], flush=True)
+    priv, pub = vaultcrypt.new_inbox_keypair()
+    doc = {"v": 1, "public": vaultcrypt.b64(pub), "private": vaultcrypt.b64(store.cipher.seal(priv, INBOX_AAD))}
+    vaultcrypt.write_atomic(INBOX_KEY, json.dumps(doc, indent=1).encode())
+
+
+def inbox_count():
+    try:
+        with open(INBOX, "rb") as f:
+            return sum(1 for line in f if line.strip())
+    except OSError:
+        return 0
+
+
+def save_locked(text):
+    """POST /api/save on a locked vault: check each link, seal the good ones into the inbox."""
+    try:
+        pub = vaultcrypt.unb64(json.loads(INBOX_KEY.read_text())["public"])
+    except (OSError, ValueError, KeyError):
+        return None     # no inbox key yet: it is made at the next unlock
+    out, keep = [], []
+    for tok in re.split(r"[\s,]+", text or ""):
+        tok = tok.strip()
+        if not tok:
+            continue
+        m = re.fullmatch(r"#?(\d{1,8})", tok) or re.search(r"nhentai\.(?:net|to|xxx)/g/(\d+)", tok)
+        if m:
+            keep.append(str(int(m.group(1))))
+            out.append({"kind": "gallery", "id": int(m.group(1)), "status": "waiting for unlock"})
+        elif video_site_ok(tok):
+            keep.append(normalize_video_url(tok))
+            out.append({"kind": "video", "id": None, "status": "waiting for unlock"})
+        elif re.match(r"https?://", tok):
+            out.append({"kind": "unknown", "input": tok[:200], "status": "site not allowed"})
+        else:
+            out.append({"kind": "unknown", "input": tok, "status": "ignored"})
+    if keep:
+        line = vaultcrypt.b64(vaultcrypt.seal_to(pub, " ".join(keep).encode("utf-8"))) + "\n"
+        with _inbox_lock, open(INBOX, "a", encoding="ascii") as f:
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+    return out
+
+
+def drain_inbox():
+    """At unlock: queue everything added while locked, then forget the inbox."""
+    with _inbox_lock:
+        try:
+            lines = INBOX.read_text(encoding="ascii").split()
+        except OSError:
+            return
+        try:
+            priv = store.cipher.open_blob(vaultcrypt.unb64(json.loads(INBOX_KEY.read_text())["private"]), INBOX_AAD)
+        except Exception as e:
+            print(f"Could not open the inbox key: {e}", flush=True)
+            return
+        queued = 0
+        for line in lines:
+            try:
+                text = vaultcrypt.open_sealed(priv, vaultcrypt.unb64(line)).decode("utf-8")
+            except Exception:
+                continue    # damaged entry: skip it rather than lose the rest
+            queued += sum(1 for r in save_input(text) if r["kind"] != "unknown")
+        INBOX.unlink(missing_ok=True)
+        if lines:
+            print(f"Queued {queued} link(s) added while locked", flush=True)
 
 
 def migrate_files():
@@ -247,11 +349,13 @@ def migrate_files():
             if not f.is_file():
                 continue
             if not f.name.endswith(".part"):
-                target = store.edir(kind, rid)
-                target.mkdir(parents=True, exist_ok=True)
-                dest = target / store.cipher.name(f.name)
-                if not dest.exists():
-                    store.cipher.write_file(dest, vaultcrypt.file_chunks(f))
+                try:
+                    dest = store.epath(kind, rid, f.name)
+                except ValueError:      # a name the vault would never serve: drop it with the plain copy
+                    dest = None
+                if dest and not dest.exists():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    store.cipher.write_file(dest, vaultcrypt.file_chunks(f), store.aad(kind, rid, f.name))
             try:
                 f.unlink()
             except OSError:
@@ -331,20 +435,36 @@ def lock_and_restart():
 
 # ------------------------------------------------------------------- file store
 
+SAFE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,99}")
+
+
+def safe_name(name):
+    """File names come from nhentai's API and yt-dlp. Only plain names like "12.webp" are ever used as one:
+    no slashes or backslashes, no "..", no drive letters, nothing that could point outside the vault."""
+    if not isinstance(name, str) or not SAFE_NAME.fullmatch(name) or ".." in name:
+        raise ValueError(f"unsafe file name: {str(name)[:60]!r}")
+    return name
+
+
 class Store:
     """Gallery and video files. Plain: data/<kind>/<id>/<name>. Encrypted: data/store/<hmac>/<hmac>, where
     files not yet moved over by migrate_files() are still read from the plain folders."""
     cipher = None
 
+    @staticmethod
+    def aad(kind, rid, name):
+        """What an encrypted file is bound to: it only decrypts in that one place."""
+        return f"{kind}/{int(rid)}/{name}".encode()
+
     def legacy(self, kind, rid, name=None):
-        d = DATA / kind / str(rid)
-        return d / name if name else d
+        d = DATA / kind / str(int(rid))
+        return d / safe_name(name) if name else d
 
     def edir(self, kind, rid):
         return STORE / self.cipher.name(f"{kind}/{rid}")
 
     def epath(self, kind, rid, name):
-        return self.edir(kind, rid) / self.cipher.name(name)
+        return self.edir(kind, rid) / self.cipher.name(safe_name(name))
 
     def exists(self, kind, rid, name):
         if self.cipher and self.epath(kind, rid, name).is_file():
@@ -355,7 +475,7 @@ class Store:
     def write(self, kind, rid, name, data):
         if self.cipher:
             self.edir(kind, rid).mkdir(parents=True, exist_ok=True)
-            self.cipher.write_file(self.epath(kind, rid, name), [data])
+            self.cipher.write_file(self.epath(kind, rid, name), [data], self.aad(kind, rid, name))
         else:
             self.legacy(kind, rid).mkdir(parents=True, exist_ok=True)
             vaultcrypt.write_atomic(self.legacy(kind, rid, name), data)
@@ -364,7 +484,7 @@ class Store:
         """Move a finished file (from TMP) into the store."""
         if self.cipher:
             self.edir(kind, rid).mkdir(parents=True, exist_ok=True)
-            self.cipher.write_file(self.epath(kind, rid, name), vaultcrypt.file_chunks(src))
+            self.cipher.write_file(self.epath(kind, rid, name), vaultcrypt.file_chunks(src), self.aad(kind, rid, name))
             src.unlink()
         else:
             self.legacy(kind, rid).mkdir(parents=True, exist_ok=True)
@@ -375,7 +495,8 @@ class Store:
         if self.cipher:
             p = self.epath(kind, rid, name)
             if p.is_file():
-                return vaultcrypt.plain_size(p.stat().st_size), lambda s, n: self.cipher.read_file(p, s, n)
+                aad = self.aad(kind, rid, name)
+                return vaultcrypt.file_plain_size(p), lambda s, n: self.cipher.read_file(p, s, n, aad)
         p = self.legacy(kind, rid, name)
         if p.is_file():
             return p.stat().st_size, lambda s, n: _plain_range(p, s, n)
@@ -512,30 +633,50 @@ def enqueue_gallery(gid):
 
 
 def store_gallery_meta(gid, m):
+    # Everything here comes from nhentai's API, so it is checked before it is stored: file names must be plain
+    # names (see safe_name), numbers must be numbers, text must be text.
     t = m.get("title") or {}
     cover, thumb = m.get("cover") or {}, m.get("thumbnail") or {}
-    base = lambda p: p.rsplit("/", 1)[-1] if p else None
+    base = lambda p: safe_name(p.rsplit("/", 1)[-1]) if isinstance(p, str) and p else None
+    text = lambda v: v if isinstance(v, str) else None
+    pages = m.get("pages") or []
     with _db_lock:
         _db.execute(
             """UPDATE galleries SET media_id=?, title_en=?, title_jp=?, title_pretty=?, num_pages=?,
                upload_date=?, cover_file=?, cover_w=?, cover_h=?, thumb_file=?, thumb_w=?, thumb_h=?,
                raw_json=? WHERE id=?""",
-            (m.get("media_id"), t.get("english") or t.get("pretty") or f"#{gid}", t.get("japanese"),
-             t.get("pretty") or t.get("english"), len(m.get("pages") or []) or m.get("num_pages", 0),
-             m.get("upload_date"), base(cover.get("path")), cover.get("width"), cover.get("height"),
-             base(thumb.get("path")), thumb.get("width"), thumb.get("height"),
+            (str(m["media_id"])[:40] if m.get("media_id") is not None else None, text(t.get("english")) or text(t.get("pretty")) or f"#{gid}",
+             text(t.get("japanese")), text(t.get("pretty")) or text(t.get("english")),
+             len(pages) or num(m.get("num_pages")) or 0,
+             num(m.get("upload_date")), base(cover.get("path")), num(cover.get("width")), num(cover.get("height")),
+             base(thumb.get("path")), num(thumb.get("width")), num(thumb.get("height")),
              json.dumps({k: v for k, v in m.items() if k != "comments"}), gid))
         _db.execute("DELETE FROM gallery_tags WHERE gallery_id=?", (gid,))
         for tag in m.get("tags") or []:
+            if num(tag.get("id")) is None or not all(isinstance(tag.get(k), str) for k in ("type", "name")):
+                continue
             _db.execute("INSERT OR REPLACE INTO tags(id, type, name, slug) VALUES(?,?,?,?)",
-                        (tag["id"], tag["type"], tag["name"], tag.get("slug") or tag["name"]))
-            _db.execute("INSERT OR IGNORE INTO gallery_tags VALUES(?,?)", (gid, tag["id"]))
+                        (num(tag["id"]), tag["type"], tag["name"], text(tag.get("slug")) or tag["name"]))
+            _db.execute("INSERT OR IGNORE INTO gallery_tags VALUES(?,?)", (gid, num(tag["id"])))
         _db.execute("DELETE FROM pages WHERE gallery_id=?", (gid,))
-        for p in m.get("pages") or []:
+        for p in pages:
             _db.execute("INSERT INTO pages VALUES(?,?,?,?,?,?,?,?)",
-                        (gid, p["number"], base(p["path"]), base(p.get("thumbnail")), p.get("width"),
-                         p.get("height"), p.get("thumbnail_width"), p.get("thumbnail_height")))
+                        (gid, num(p.get("number")), base(p.get("path")), base(p.get("thumbnail")), num(p.get("width")),
+                         num(p.get("height")), num(p.get("thumbnail_width")), num(p.get("thumbnail_height"))))
         _db.commit()
+
+
+def num(v):
+    """An integer from untrusted data, or None."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float) and v.is_integer():
+        return int(v)
+    if isinstance(v, str) and re.fullmatch(r"-?\d{1,15}", v.strip()):
+        return int(v)
+    return None
 
 
 def archive_gallery(gid):
@@ -1013,14 +1154,16 @@ LOCKED = {"error": "The vault is locked", "locked": True}
 
 
 def vault_state():
-    return {"mode": state["mode"], "migrate": state["migrate"], "idle_lock_minutes": IDLE_LOCK_SECONDS / 60}
+    return {"mode": state["mode"], "migrate": state["migrate"], "idle_lock_minutes": IDLE_LOCK_SECONDS / 60,
+            "inbox": inbox_count() if state["mode"] == "locked" else 0, "warning": state.get("warning")}
 
 
 # ---------------------------------------------------------------- http handler
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "DoujinVault/0.1"
+    server_version = "DoujinVault"
+    sys_version = ""            # don't announce the Python version
 
     def log_message(self, fmt, *args):
         pass
@@ -1065,6 +1208,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             code = 206
         length = end - start + 1
+        # Decrypt the first piece before answering: a damaged, swapped or tampered file gets a clear error
+        # instead of a promised body that breaks off. (Later pieces are still checked as they are sent.)
+        chunks, first = iter(()), b""
+        if length > 0 and self.command != "HEAD":
+            chunks = read(start, length)
+            try:
+                first = next(chunks, b"")
+            except Exception:
+                return self.send_json({"error": "This file is damaged or has been tampered with"}, 500)
         self.send_response(code)
         self.send_header("Content-Type", mimetypes.guess_type(name)[0] or "application/octet-stream")
         self.send_header("Content-Length", str(length))
@@ -1076,7 +1228,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "HEAD" or length == 0:
             return
         try:
-            for chunk in read(start, length):
+            self.wfile.write(first)
+            for chunk in chunks:
                 self.wfile.write(chunk)
         except (ConnectionError, OSError):
             self.close_connection = True
@@ -1139,8 +1292,11 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/media/"):
             if state["mode"] == "locked":
                 return self.send_json(LOCKED, 423)
-            m = re.fullmatch(r"/media/(galleries|videos)/(\d+)/([\w][\w.\-]*)", path)
-            found = m and store.open(m[1], int(m[2]), m[3])
+            m = re.fullmatch(r"/media/(galleries|videos)/(\d{1,12})/([^/\\]+)", path)
+            try:
+                found = m and store.open(m[1], int(m[2]), m[3])
+            except ValueError:      # not a plain file name (see safe_name)
+                found = None
             if not found:
                 return self.send_json({"error": "not found"}, 404)
             # Encrypted: never let the browser keep decrypted copies in its disk cache.
@@ -1151,6 +1307,10 @@ class Handler(BaseHTTPRequestHandler):
             parts = path[5:].strip("/").split("/")
             if parts[0] == "vault":
                 return self.vault_api(method, parts[1:], body)
+            if state["mode"] == "locked" and method == "POST" and parts == ["save"]:
+                saved = save_locked(str(body.get("input", "")))
+                if saved is not None:
+                    return self.send_json({"saved": saved, "locked": True})
             if state["mode"] == "locked":
                 return self.send_json(LOCKED, 423)
             return self.api(method, parts, p, body)
@@ -1252,8 +1412,11 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionError, BrokenPipeError):
             self.close_connection = True
         except Exception as e:
+            # The details (paths, library messages) go to the console, not to the browser.
+            print(f"Error in {self.command} {self.path[:120]}: {type(e).__name__}: {e}", flush=True)
+            msg = str(e) if isinstance(e, (ValueError, RuntimeError)) and len(str(e)) < 120 else "Internal error"
             try:
-                self.send_json({"error": str(e)}, 500)
+                self.send_json({"error": msg}, 500)
             except Exception:
                 self.close_connection = True
 
