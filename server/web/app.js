@@ -31,7 +31,23 @@ async function api(path, opts) {
   if (r.status === 401 && BASE) location.href = '/admin?next=' + enc(location.pathname);   // signed out of the host site
   if (r.status === 423 && data.locked) { showLock(); throw Object.assign(new Error('locked'), { locked: true }); }
   if (!r.ok) throw Object.assign(new Error(data.error || r.statusText), { status: r.status });
-  return data;
+  return numbersOnly(data);
+}
+
+// Much of what the API returns came from nhentai or a video site. Fields that are meant to be numbers are put
+// into the page unescaped (sizes, page counts, progress), so anything else in them is dropped here.
+const NUM_KEYS = new Set(['id', 'num_pages', 'pages_done', 'thumb_w', 'thumb_h', 'cover_w', 'cover_h', 'w', 'h', 'tw',
+  'th', 'n', 'progress', 'duration', 'count', 'total', 'page', 'saved_at', 'done', 'galleries', 'videos', 'pending', 'inbox']);
+function numbersOnly(x) {
+  if (Array.isArray(x)) return x.map(numbersOnly);
+  if (!x || typeof x !== 'object') return x;
+  for (const [k, v] of Object.entries(x)) {
+    if (NUM_KEYS.has(k) && v !== null && typeof v !== 'object') {
+      const n = typeof v === 'number' ? v : NaN;
+      x[k] = Number.isFinite(n) ? n : null;
+    } else if (v && typeof v === 'object') x[k] = numbersOnly(v);
+  }
+  return x;
 }
 
 /* ------------------------------------------------------------ lock screen */
@@ -49,9 +65,28 @@ function showLock(message = '') {
       <p>Everything is stored encrypted. Enter your passphrase to open it. It locks again after an hour away from your keyboard and mouse.</p>
       <form id="unlock-form"><input type="password" id="unlock-pw" autocomplete="current-password" placeholder="Passphrase" autofocus>
       <button class="btn btn-primary" type="submit">Unlock</button></form>
-      <p class="result" id="unlock-msg">${esc(message)}</p></div>`;
+      <p class="result" id="unlock-msg">${esc(message)}</p></div>
+    <div class="container add-box lock-box lock-add">
+      <h2>Add while locked</h2>
+      <p>nhentai links or gallery IDs, YouTube and xvideos links. They are stored encrypted and download the next time you unlock.</p>
+      <textarea id="lock-add-input" spellcheck="false" placeholder="https://nhentai.net/g/123456/&#10;123457"></textarea>
+      <div class="row"><button class="btn btn-secondary" id="lock-add-btn">Add</button><span class="result" id="lock-add-result"></span></div></div>`;
   const form = document.getElementById('unlock-form');
   const msg = document.getElementById('unlock-msg');
+  const addInput = document.getElementById('lock-add-input'), addResult = document.getElementById('lock-add-result');
+  const waiting = (n) => (n ? `${n} addition${n === 1 ? '' : 's'} waiting for unlock` : '');
+  api('/vault/state').then((s) => { if (!addResult.textContent) addResult.textContent = waiting(s.inbox); }).catch(() => {});
+  document.getElementById('lock-add-btn').addEventListener('click', async () => {
+    if (!addInput.value.trim()) return;
+    try {
+      const r = await post('/save', { input: addInput.value });
+      const ok = r.saved.filter((s) => s.kind !== 'unknown').length, bad = r.saved.length - ok;
+      addResult.textContent = (r.locked ? `${ok} added, downloads after unlock` : `${ok} queued`) + (bad ? `, ${bad} not recognised` : '');
+      if (ok) addInput.value = '';
+    } catch (err) {
+      addResult.textContent = err.locked ? 'Unlock once to turn on adding while locked.' : err.message;
+    }
+  });
   document.getElementById('unlock-pw').focus();
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -96,7 +131,14 @@ function fmtDuration(s) {
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
   return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(sec).padStart(2, '0');
 }
-function setTitle(t) { document.title = t ? `${t} » DoujinVault` : 'DoujinVault'; }
+// The tab title ends up in the browser's history. While the vault is encrypted it stays just "DoujinVault", so
+// titles of what you read don't land on disk unencrypted. (Until the mode is known, assume encrypted.)
+let vaultMode = null;
+let wantedTitle = '';
+function setTitle(t) {
+  wantedTitle = t;
+  document.title = t && vaultMode === 'plain' ? `${t} » DoujinVault` : 'DoujinVault';
+}
 function withParams(params) {
   const u = new URL(location.href);
   for (const [k, v] of Object.entries(params)) (v === null || v === '') ? u.searchParams.delete(k) : u.searchParams.set(k, v);
@@ -147,6 +189,7 @@ async function refreshBadge() {
     b.hidden = !s.pending;
     b.textContent = s.pending;
     document.getElementById('menu-lock').hidden = s.mode !== 'unlocked';
+    if (s.mode !== vaultMode) { vaultMode = s.mode; setTitle(wantedTitle); }
   } catch (e) { /* server restarting */ }
 }
 
@@ -451,6 +494,7 @@ function securityBox(vs) {
   const m = vs.migrate;
   return `<div class="container add-box security"><div class="queue-head"><h2>Encryption: on</h2>
       <button class="btn btn-secondary btn-thin" data-lock>${icon('lock')}Lock now</button></div>
+      ${vs.warning ? `<div class="notice error">${esc(vs.warning)}</div>` : ''}
       ${m ? `<p>Encrypting existing files: ${m.done.toLocaleString()} of ${m.total.toLocaleString()}
         <span class="bar"><i style="width:${m.total ? (m.done / m.total) * 100 : 0}%"></i></span></p>` : '<p>All files are encrypted.</p>'}
       <form data-sec="passphrase"><input type="password" name="old" autocomplete="current-password" placeholder="Current passphrase">
@@ -599,12 +643,12 @@ let sgActive = -1;
 let sgTimer = null;
 let sgSeq = 0;
 
-function recentSearches() {
-  try { return JSON.parse(localStorage.getItem('recent') || '[]'); } catch (e) { return []; }
-}
-function rememberSearch(v) {
-  try { localStorage.setItem('recent', JSON.stringify([v, ...recentSearches().filter((r) => r !== v)].slice(0, 6))); } catch (e) { /* storage blocked */ }
-}
+// Recent searches live in this tab's memory only: browser storage is written to disk unencrypted.
+// (Earlier versions kept them in localStorage; that copy is removed.)
+let recent = [];
+try { localStorage.removeItem('recent'); } catch (e) { /* storage blocked */ }
+function recentSearches() { return recent; }
+function rememberSearch(v) { recent = [v, ...recent.filter((r) => r !== v)].slice(0, 6); }
 function runSearch(v) {
   v = v.trim();
   searchInput.value = v;

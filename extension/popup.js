@@ -16,7 +16,7 @@ document.getElementById('save').addEventListener('click', async () => {
   if (!r.ok) return setStatus(r.error, true);
   const item = r.saved[0];
   setStatus(!item || item.kind === 'unknown' ? 'Could not recognise this page'
-    : item.status === 'complete' ? 'Already in your vault' : `Queued ${item.kind}`, !item || item.kind === 'unknown');
+    : item.status === 'complete' ? 'Already in your vault' : r.locked ? `Added ${item.kind} - downloads after you unlock` : `Queued ${item.kind}`, !item || item.kind === 'unknown');
 });
 document.getElementById('open').addEventListener('click', () => { send({ type: 'open', path: '/' }); window.close(); });
 document.getElementById('queue').addEventListener('click', () => { send({ type: 'open', path: '/queue/' }); window.close(); });

@@ -8,7 +8,7 @@ async function call(path, opts) {
     // the header tells the server this is the addon, not some web page
     const r = await fetch(BASE + path, { ...opts, headers: { 'X-DoujinVault': '1', ...(opts && opts.headers) } });
     const data = await r.json();
-    return r.ok ? { ok: true, ...data } : { ok: false, error: data.error || r.statusText };
+    return r.ok ? { ok: true, ...data } : { ok: false, locked: Boolean(data.locked), error: data.error || r.statusText };
   } catch (e) {
     return { ok: false, offline: true, error: 'DoujinVault is not running - start it with start.bat' };
   }

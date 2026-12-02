@@ -89,6 +89,12 @@ Videos are saved as MP4 up to 1080p; change the `-S` line in `archive_video` in 
 - Downloads are made by the server, not the browser, so they use your system's normal connection
   (and go through a VPN only if a system-wide VPN is connected).
 - Video links are accepted only from allowed sites (see `VAULT_VIDEO_SITES`).
+- What the download sites send back is treated as untrusted: file names must be plain names (so nothing can be
+  written outside the vault), and numbers must be numbers before they reach the page.
+- yt-dlp runs YouTube's player script in Node or Deno with their sandbox switched on (no file or process access).
+- Error messages shown in the browser are kept short; the details go to the server's console.
+- The vault trusts the local addon, and so any program running under your Windows account. Encryption protects
+  the vault while it is locked or the PC is off, not from malware running while it is unlocked.
 
 ## Encryption
 
@@ -101,12 +107,21 @@ Existing files are converted in the background and the vault stays usable meanwh
 - An unlocked vault locks itself after an hour with no keyboard or mouse input anywhere in Windows
   (a long video watched hands-off counts as away). See `VAULT_IDLE_LOCK_MINUTES`.
 - The passphrase can be changed on the **Add** page.
+- Each file has its own key and is bound to its place in the vault, so files can't be swapped or moved around
+  on disk without the vault noticing.
+- While encrypted, the tab title stays "DoujinVault" (so titles stay out of browser history) and recent searches
+  are kept in memory only. Page addresses with gallery numbers still enter browser history; a browser that
+  clears history on exit (Mullvad, private windows) avoids that.
+- Links saved while the vault is locked are sealed to a public key and queued at the next unlock. If that key
+  was swapped on disk while locked, the vault says so at unlock and makes a new one.
 
 > **There is no recovery.** Without the passphrase the data cannot be opened.
 
 Limits: a video is unencrypted on disk while yt-dlp downloads it (in `data/tmp`, emptied on every start), and
 unencrypted copies removed during conversion may linger in free disk space until overwritten (`cipher /w:C:\`
-wipes it). The import tools below work on an unencrypted vault only.
+wipes it). The key can also reach Windows' page file or hibernation file while unlocked. Someone able to write
+to the disk could put back an older copy of the encrypted index (undoing recent changes) without it being
+noticed. The import tools below work on an unencrypted vault only.
 
 ## Short address (optional)
 
