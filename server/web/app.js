@@ -25,10 +25,15 @@ const ICONS = {
 };
 const icon = (name, filled) => `<svg class="ic${filled ? ' fill' : ''}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
 
+// Only a same-site path is followed, never a full address handed over in a response.
+// The way back is always this page; the response only says which sign-in to use.
+const signInUrl = (login) => (typeof login === 'string' && login.startsWith('/auth/github') ? '/auth/github' : '/admin') + '?next=' + enc(location.pathname + location.search);
+
 async function api(path, opts) {
   const r = await fetch(BASE + '/api' + path, opts);
   const data = await r.json().catch(() => ({}));
-  if (r.status === 401 && BASE) location.href = '/admin?next=' + enc(location.pathname);   // signed out of the host site
+  // Signed out of the host site (NewsMap). On the vault's own public name it says where to sign in: GitHub.
+  if (r.status === 401 && (BASE || data.login)) location.href = signInUrl(data.login);
   if (r.status === 423 && data.locked) { showLock(); throw Object.assign(new Error('locked'), { locked: true }); }
   if (!r.ok) throw Object.assign(new Error(data.error || r.statusText), { status: r.status });
   return numbersOnly(data);
@@ -52,35 +57,64 @@ function numbersOnly(x) {
 
 /* ------------------------------------------------------------ lock screen */
 
+// The vault is only reached through NewsMap's GitHub gate, where anything the owner's account does opens it. So a
+// locked vault is not a question for the visitor: this screen asks the gate to open it ("wake") and carries on as
+// soon as it is open. auto=false (after Lock) waits for a click or key press instead. The passphrase only appears
+// when GitHub unlock is not available (never set up, or this Windows account's copy of the key is gone): recovery.
 let lockShown = false;
-function showLock(message = '') {
+function showLock(message = '', auto = true) {
   if (lockShown) return;
   lockShown = true;
   clearTimeout(pollTimer);
   keyHandler = null;
   document.documentElement.classList.remove('reading');
+  setTitle(auto ? 'Opening' : 'Locked');
+  content.innerHTML = `<div class="container add-box lock-box">
+      <h2>${icon('lock')}${auto ? 'Opening the vault…' : 'Vault locked'}</h2>
+      <p class="result" id="unlock-msg">${esc(message || (auto ? '' : 'Click anywhere or press a key to open it.'))}</p></div>`;
+  const msg = document.getElementById('unlock-msg');
+  let tries = 0, timer = null;
+  const stop = () => { clearTimeout(timer); document.removeEventListener('pointerdown', poke); document.removeEventListener('keydown', poke); };
+  const attempt = () => {
+    clearTimeout(timer);
+    api('/vault/state?wake=1').then((s) => {
+      if (!lockShown) return stop();
+      if (s.mode !== 'locked') { stop(); lockShown = false; return render(); }
+      if (!s.github_unlock) { stop(); return showRecovery(s); }
+      if (++tries < 20) timer = setTimeout(attempt, 1500);
+      else msg.textContent = 'The vault did not open. Reload the page to try again.';
+    }).catch(() => {      // restarting after a lock: it is back within seconds
+      if (lockShown && ++tries < 20) timer = setTimeout(attempt, 1500);
+    });
+  };
+  const poke = () => { tries = 0; msg.textContent = ''; attempt(); };
+  document.addEventListener('pointerdown', poke);
+  document.addEventListener('keydown', poke);
+  if (auto) attempt();
+}
+
+// Recovery only: GitHub unlock cannot open the vault, so the passphrase (and adding while locked) is offered.
+function showRecovery(s) {
   setTitle('Locked');
   content.innerHTML = `<div class="container add-box lock-box">
       <h2>${icon('lock')}Vault locked</h2>
-      <p>Everything is stored encrypted. Enter your passphrase to open it. It locks again after an hour away from your keyboard and mouse.</p>
+      <p>GitHub unlock is not available on this PC, so the vault needs its passphrase once. After that, signing in with GitHub opens it again.</p>
       <form id="unlock-form"><input type="password" id="unlock-pw" autocomplete="current-password" placeholder="Passphrase" autofocus>
       <button class="btn btn-primary" type="submit">Unlock</button></form>
-      <p class="result" id="unlock-msg">${esc(message)}</p></div>
+      <p class="result" id="unlock-msg"></p></div>
     <div class="container add-box lock-box lock-add">
       <h2>Add while locked</h2>
       <p>nhentai links or gallery IDs, YouTube and xvideos links. They are stored encrypted and download the next time you unlock.</p>
       <textarea id="lock-add-input" spellcheck="false" placeholder="https://nhentai.net/g/123456/&#10;123457"></textarea>
       <div class="row"><button class="btn btn-secondary" id="lock-add-btn">Add</button><span class="result" id="lock-add-result"></span></div></div>`;
-  const form = document.getElementById('unlock-form');
   const msg = document.getElementById('unlock-msg');
   const addInput = document.getElementById('lock-add-input'), addResult = document.getElementById('lock-add-result');
-  const waiting = (n) => (n ? `${n} addition${n === 1 ? '' : 's'} waiting for unlock` : '');
-  api('/vault/state').then((s) => { if (!addResult.textContent) addResult.textContent = waiting(s.inbox); }).catch(() => {});
+  if (s.inbox) addResult.textContent = `${s.inbox} addition${s.inbox === 1 ? '' : 's'} waiting for unlock`;
   document.getElementById('lock-add-btn').addEventListener('click', async () => {
     if (!addInput.value.trim()) return;
     try {
       const r = await post('/save', { input: addInput.value });
-      const ok = r.saved.filter((s) => s.kind !== 'unknown').length, bad = r.saved.length - ok;
+      const ok = r.saved.filter((x) => x.kind !== 'unknown').length, bad = r.saved.length - ok;
       addResult.textContent = (r.locked ? `${ok} added, downloads after unlock` : `${ok} queued`) + (bad ? `, ${bad} not recognised` : '');
       if (ok) addInput.value = '';
     } catch (err) {
@@ -88,7 +122,7 @@ function showLock(message = '') {
     }
   });
   document.getElementById('unlock-pw').focus();
-  form.addEventListener('submit', async (e) => {
+  document.getElementById('unlock-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const pw = document.getElementById('unlock-pw');
     if (!pw.value) return;
@@ -108,7 +142,7 @@ function showLock(message = '') {
 async function lockNow() {
   try { await post('/vault/lock'); } catch (e) { /* already going down */ }
   lockShown = false;
-  showLock('Locked. The vault restarts in a few seconds.');
+  showLock('', false);
 }
 const post = (path, body) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
 
