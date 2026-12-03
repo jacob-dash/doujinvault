@@ -14,7 +14,9 @@ Once encrypted (see vaultcrypt.py) the layout is instead:
     data/store/<hmac>/<hmac>         every gallery and video file, AES-256-GCM
     data/inbox.key.json              public key for links added while locked (its private half sealed)
     data/inbox.enc                   links added while locked, sealed to that key; queued at the next unlock
+    data/vault.key.dpapi             the data key again, wrapped by this Windows account (GitHub unlock only)
 """
+import hmac
 import html
 import json
 import mimetypes
@@ -57,6 +59,18 @@ DB_ENC = DATA / "vault.db.enc"
 STORE = DATA / "store"
 INBOX_KEY = DATA / "inbox.key.json"
 INBOX = DATA / "inbox.enc"
+# GitHub unlock: NewsMap, in front of the vault, signs you in with GitHub and then asks the vault to open itself.
+# The vault keeps a second copy of its data key for that, wrapped by this Windows account (DPAPI), and only opens
+# it for a request carrying VAULT_GATE_SECRET, which NewsMap passes when it starts the vault. Without that variable
+# (started by hand, start.bat) the feature is off and only the passphrase opens the vault.
+DEVICE_KEY = DATA / "vault.key.dpapi"
+GATE_SECRET = os.environ.get("VAULT_GATE_SECRET", "").strip()
+GATED = bool(GATE_SECRET) and vaultcrypt.dpapi_available
+# With a public name (NewsMap's VAULT_HOST) that is the only way in: a browser opening the vault directly on this PC
+# is sent there, and the short local name is not served (NewsMap starts the vault with VAULT_ALIAS empty).
+PUBLIC_URL = os.environ.get("VAULT_PUBLIC_URL", "").strip().rstrip("/")
+if not re.fullmatch(r"https://[a-z0-9.-]+(:\d{1,5})?", PUBLIC_URL):
+    PUBLIC_URL = ""
 DB_AAD = b"vault.db"        # what the index and the inbox's private key are bound to
 INBOX_AAD = b"inbox.key"
 TMP = DATA / "tmp"          # yt-dlp works here; emptied on every start
@@ -130,7 +144,7 @@ CREATE TABLE IF NOT EXISTS videos(
 
 
 # "plain": not encrypted (as before). "locked": encrypted, waiting for the passphrase. "unlocked": running.
-state = {"mode": "plain", "migrate": None}
+state = {"mode": "plain", "migrate": None, "locked_since": None}
 _save_lock = threading.Lock()
 _unlock_lock = threading.Lock()
 
@@ -142,6 +156,8 @@ def db_init():
     TMP.mkdir()
     if KEY_FILE.exists():
         state["mode"] = "locked"
+        # Every start of an encrypted vault is a lock (Lock, the idle lock and a reboot all end the process).
+        state["locked_since"] = time.time()
         return
     GALLERIES.mkdir(exist_ok=True)
     VIDEOS.mkdir(exist_ok=True)
@@ -193,7 +209,6 @@ def _delete_plain_db():
 
 
 def unlock(passphrase):
-    global _db
     with _unlock_lock:
         if state["mode"] != "locked":
             return
@@ -202,23 +217,56 @@ def unlock(passphrase):
         except vaultcrypt.WrongPassphrase:
             time.sleep(1)           # slows guessing down further (scrypt already costs ~0.5 s a try)
             raise
-        cipher = vaultcrypt.Cipher(key)
-        if DB_ENC.exists():
-            db = _memory_db(blob=cipher.open_blob(DB_ENC.read_bytes(), DB_AAD))
-        elif DB_FILE.exists():      # encryption was interrupted before the index was converted
-            src = sqlite3.connect(DB_FILE)
-            db = _memory_db(src=src)
-            src.close()
-        else:
-            db = _memory_db()
-        _db, store.cipher = db, cipher
-        state["mode"] = "unlocked"
-        save_db()
-        _delete_plain_db()
-        ensure_inbox_key()
-        start_engine()
-        drain_inbox()
-        start_idle_locker()
+        _open_with(key)
+        enroll_device_key(key)
+
+
+def unlock_device():
+    """GitHub unlock: open with the copy of the key this Windows account holds. False if there is none yet."""
+    with _unlock_lock:
+        if state["mode"] != "locked":
+            return True
+        if not GATED or not DEVICE_KEY.exists():
+            return False
+        key = vaultcrypt.dpapi_unprotect(DEVICE_KEY.read_bytes())
+        _open_with(key)
+        print("Unlocked by a GitHub sign-in", flush=True)
+        return True
+
+
+def enroll_device_key(key):
+    """After a passphrase unlock: keep (or refresh) the Windows-wrapped copy used by GitHub unlock."""
+    if not GATED:
+        return
+    try:
+        if DEVICE_KEY.exists() and vaultcrypt.dpapi_unprotect(DEVICE_KEY.read_bytes()) == key:
+            return
+    except OSError:
+        pass
+    vaultcrypt.write_atomic(DEVICE_KEY, vaultcrypt.dpapi_protect(key))
+    print("GitHub unlock is now set up", flush=True)
+
+
+def _open_with(key):
+    global _db
+    cipher = vaultcrypt.Cipher(key)
+    if DB_ENC.exists():     # a wrong key (a stale Windows copy) fails here, before anything changes
+        db = _memory_db(blob=cipher.open_blob(DB_ENC.read_bytes(), DB_AAD))
+    elif DB_FILE.exists():      # encryption was interrupted before the index was converted
+        src = sqlite3.connect(DB_FILE)
+        db = _memory_db(src=src)
+        src.close()
+    else:
+        db = _memory_db()
+    _db, store.cipher = db, cipher
+    state["mode"] = "unlocked"
+    state["locked_since"] = None
+    save_db()
+    _delete_plain_db()
+    ensure_inbox_key()
+    start_engine()
+    drain_inbox()
+    start_idle_locker()
 
 
 def encrypt_vault(passphrase):
@@ -228,6 +276,7 @@ def encrypt_vault(passphrase):
         if state["mode"] != "plain":
             raise RuntimeError("The vault is already encrypted")
         key = vaultcrypt.create_keyfile(KEY_FILE, passphrase)
+        enroll_device_key(key)
         with _db_lock:
             old, _db = _db, _memory_db(src=_db)
             store.cipher = vaultcrypt.Cipher(key)
@@ -402,8 +451,13 @@ def system_idle_seconds():
 
 
 def away_seconds():
+    used = time.monotonic() - _last_activity[0]
+    # Reachable from outside (GitHub unlock on): what counts is using the vault, from anywhere. Someone typing at
+    # this PC must not keep it open for a browser somewhere else.
+    if GATED:
+        return used
     idle = system_idle_seconds()
-    return idle if idle is not None else time.monotonic() - _last_activity[0]
+    return idle if idle is not None else used
 
 
 def idle_locker():
@@ -411,7 +465,7 @@ def idle_locker():
     while True:
         time.sleep(max(1.0, min(30.0, IDLE_LOCK_SECONDS / 4)))
         if state["mode"] == "unlocked" and away_seconds() >= IDLE_LOCK_SECONDS:
-            print(f"Locked after {IDLE_LOCK_SECONDS / 60:g} minutes away from keyboard and mouse", flush=True)
+            print(f"Locked after {IDLE_LOCK_SECONDS / 60:g} minutes " + ("without use" if GATED else "away from keyboard and mouse"), flush=True)
             lock_and_restart()
 
 
@@ -1155,7 +1209,8 @@ LOCKED = {"error": "The vault is locked", "locked": True}
 
 def vault_state():
     return {"mode": state["mode"], "migrate": state["migrate"], "idle_lock_minutes": IDLE_LOCK_SECONDS / 60,
-            "inbox": inbox_count() if state["mode"] == "locked" else 0, "warning": state.get("warning")}
+            "inbox": inbox_count() if state["mode"] == "locked" else 0, "warning": state.get("warning"),
+            "github_unlock": GATED and DEVICE_KEY.exists(), "locked_since": state["locked_since"]}
 
 
 # ---------------------------------------------------------------- http handler
@@ -1276,6 +1331,22 @@ class Handler(BaseHTTPRequestHandler):
     def route(self):
         if not self.allowed():
             return self.send_json({"error": "forbidden"}, 403)
+        # Liveness for the status page (Nova's monitor): says only that the vault is running. Locked or not, what it
+        # holds and everything else stay out of it, and it does not count as use.
+        if self.command in ("GET", "HEAD") and self.path == "/healthz":
+            return self.send_json({"ok": True})
+        # NewsMap and the addon mark their requests; anything else is a browser here on the PC.
+        direct =not self.headers.get("X-DoujinVault") and not (self.headers.get("Origin") or "").startswith("moz-extension://")
+        if PUBLIC_URL and direct:
+            if self.command not in ("GET", "HEAD"):
+                return self.send_json({"error": f"Use {PUBLIC_URL}"}, 403)
+            target = self.path if self.path.startswith("/") and not self.path.startswith("//") else "/"
+            self.send_response(302)
+            self.send_header("Location", PUBLIC_URL + target)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
         url = urllib.parse.urlsplit(self.path)
         path = urllib.parse.unquote(url.path)
         p = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
@@ -1284,7 +1355,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/"):
             first = path[5:].strip("/").split("/")[0]
-            if (method, first) not in BACKGROUND_POLLS and path.rstrip("/") != "/api/vault/state":
+            # ?wake=1: a click on the lock screen (through NewsMap's GitHub gate), which is use like any other.
+            if ((method, first) not in BACKGROUND_POLLS and path.rstrip("/") != "/api/vault/state") or p.get("wake") == "1":
                 touch()
         else:
             touch()     # pages, pictures and video: reading and watching count as use
@@ -1382,6 +1454,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(pw, str) or not pw:
                     return self.send_json({"error": "Enter your passphrase"}, 400)
                 unlock(pw)
+            elif parts[0] == "github-unlock":
+                # Only NewsMap knows the secret; it calls this once your GitHub sign-in has been checked.
+                given = self.headers.get("X-Vault-Gate") or ""
+                if not GATED or not hmac.compare_digest(given.encode(), GATE_SECRET.encode()):
+                    return self.send_json({"error": "forbidden"}, 403)
+                if not unlock_device():
+                    return self.send_json({"error": "Unlock once with the passphrase to set up GitHub unlock"}, 409)
             elif parts[0] == "encrypt":
                 if not isinstance(pw, str) or len(pw) < 8:
                     return self.send_json({"error": "Use a passphrase of at least 8 characters"}, 400)

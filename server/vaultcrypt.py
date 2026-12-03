@@ -230,3 +230,42 @@ def file_chunks(path, size=1024 * 1024):
             if not b:
                 return
             yield b
+
+
+# ---- this Windows account's own key store (DPAPI): lets a signed-in GitHub session open the vault without the
+# passphrase. Only this Windows user on this PC can unwrap it, so a copied data folder still needs the passphrase.
+def _dpapi(data, entropy, protect):
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    def blob(b):
+        buf = ctypes.create_string_buffer(b, len(b))
+        return Blob(len(b), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
+
+    crypt32, kernel32 = ctypes.windll.crypt32, ctypes.windll.kernel32
+    src, _keep1 = blob(data)
+    ent, _keep2 = blob(entropy)
+    out = Blob()
+    fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    # CRYPTPROTECT_UI_FORBIDDEN: never show a prompt (the vault runs without a window).
+    if not fn(ctypes.byref(src), None, ctypes.byref(ent), None, None, 0x1, ctypes.byref(out)):
+        raise OSError(f"DPAPI failed ({ctypes.GetLastError()})")
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        kernel32.LocalFree(out.pbData)
+
+
+DPAPI_ENTROPY = b"doujinvault github unlock v1"
+dpapi_available = os.name == "nt"
+
+
+def dpapi_protect(data):
+    return _dpapi(data, DPAPI_ENTROPY, True)
+
+
+def dpapi_unprotect(data):
+    return _dpapi(data, DPAPI_ENTROPY, False)
