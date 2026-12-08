@@ -57,12 +57,17 @@ function numbersOnly(x) {
 
 /* ------------------------------------------------------------ lock screen */
 
-// The vault is only reached through NewsMap's GitHub gate, where anything the owner's account does opens it. So a
-// locked vault is not a question for the visitor: this screen asks the gate to open it ("wake") and carries on as
-// soon as it is open. auto=false (after Lock) waits for a click or key press instead. The passphrase only appears
-// when GitHub unlock is not available (never set up, or this Windows account's copy of the key is gone): recovery.
+// The vault is only reached through NewsMap's GitHub gate, which opens it for the owner's account when this screen
+// asks (a POST to /api/vault/wake from this page; nothing else unlocks it). So a locked vault is not a question for
+// the visitor: this screen asks the gate ("wake") and carries on as soon as it is open. It asks by itself only right
+// after the owner opened the page directly (NewsMap marks that page with data-wake="auto"), once; otherwise (after
+// Lock, the idle lock in an open tab, a page reached from another site) it waits for a click or key press. The
+// passphrase only appears when GitHub unlock is not available (never set up, or this Windows account's copy of the
+// key is gone): recovery.
 let lockShown = false;
-function showLock(message = '', auto = true) {
+let autoWake = document.documentElement.dataset.wake === 'auto';
+const takeAutoWake = () => { const ok = autoWake && performance.now() < 15000; autoWake = false; return ok; };
+function showLock(message = '', auto = takeAutoWake()) {
   if (lockShown) return;
   lockShown = true;
   clearTimeout(pollTimer);
@@ -77,13 +82,16 @@ function showLock(message = '', auto = true) {
   const stop = () => { clearTimeout(timer); document.removeEventListener('pointerdown', poke); document.removeEventListener('keydown', poke); };
   const attempt = () => {
     clearTimeout(timer);
-    api('/vault/state?wake=1').then((s) => {
+    post('/vault/wake').then((s) => {
       if (!lockShown) return stop();
       if (s.mode !== 'locked') { stop(); lockShown = false; return render(); }
       if (!s.github_unlock) { stop(); return showRecovery(s); }
       if (++tries < 20) timer = setTimeout(attempt, 1500);
       else msg.textContent = 'The vault did not open. Reload the page to try again.';
-    }).catch(() => {      // restarting after a lock: it is back within seconds
+    }).catch((err) => {
+      // Not allowed to open it (a guest link): say so and stop asking.
+      if (err.status === 403) { stop(); msg.textContent = err.message || 'Only the owner can open the vault.'; return; }
+      // restarting after a lock: it is back within seconds
       if (lockShown && ++tries < 20) timer = setTimeout(attempt, 1500);
     });
   };
@@ -371,14 +379,16 @@ async function reader(id, n) {
   const go = (p) => navigate(p < 1 ? `/g/${id}/` : p > total ? `/g/${id}/` : href(p));
   keyHandler = (e) => {
     if (e.target.matches('input, textarea') || e.ctrlKey || e.altKey || e.metaKey) return;
-    if (e.key === 'ArrowRight' || e.key === 'd') go(n + 1);
-    else if (e.key === 'ArrowLeft' || e.key === 'a') go(n - 1);
+    if (TV_ON && e.target.closest && e.target.closest('nav, .reader-bar')) return;
+    if (e.key === 'ArrowRight' || e.key === 'd') { e.preventDefault(); go(n + 1); }
+    else if (e.key === 'ArrowLeft' || e.key === 'a') { e.preventDefault(); go(n - 1); }
   };
   for (const next of g.pages.slice(n, n + 2)) new Image().src = BASE + next.src;  // preload
   return {
     html: `${bar}<section id="image-container"><img src="${esc(page.src)}" width="${page.w || ''}" height="${page.h || ''}" alt="Page ${n}"></section>`,
     after() {
       document.getElementById('image-container').addEventListener('click', (e) => {
+        if (e.detail === 0) return go(n + 1);   // Enter on a remote / keyboard: next page
         const r = e.currentTarget.getBoundingClientRect();
         go((e.clientX - r.left) < r.width * 0.35 ? n - 1 : n + 1);
       });
@@ -490,6 +500,7 @@ async function queuePage() {
       <div class="container add-box"><div class="queue-head"><h2>Downloads</h2>${failed ? `<button class="btn btn-secondary btn-thin" data-clear-failed="${failed}">${icon('trash')}Remove failed (${failed})</button>` : ''}</div>
         ${rows.length ? `<table class="queue">${rows.join('')}</table>` : '<p style="margin:6px 0 0">Nothing in progress.</p>'}
       </div>
+      ${shrinkBox(data.shrink)}
       ${vs.mode === 'plain' ? '' : securityBox(vs)}`,
     pending: true,   // keep this page live
     after() {
@@ -510,6 +521,22 @@ async function queuePage() {
     },
     keepScroll: true,
   };
+}
+
+// Shrink videos: the server re-encodes saved videos as HEVC and replaces each original once the smaller copy checks out.
+const HEVC = 'video/mp4; codecs="hvc1.1.6.L123.B0"';
+const gb = (bytes) => (Number(bytes) / 2 ** 30).toFixed(Number(bytes) < 10 * 2 ** 30 ? 2 : 1) + ' GB';
+
+function shrinkBox(s) {
+  if (!s || !s.total) return '';
+  const left = s.total - s.done - s.kept;
+  const now = s.now ? `<p>${esc(s.now.title || '')} <span class="bar"><i style="width:${Number(s.now.progress) || 0}%"></i></span>${Math.round(Number(s.now.progress) || 0)}%</p>` : '';
+  const sum = s.done || s.kept ? `${s.done} of ${s.total} smaller${s.done ? `, ${gb(s.before - s.after)} freed` : ''}${s.kept ? `, ${s.kept} kept as they were` : ''}${left ? `, ${left} to go` : ''}.` : '';
+  return `<div class="container add-box"><div class="queue-head"><h2>Shrink videos: ${s.on ? 'on' : 'off'}</h2>
+      ${s.ffmpeg ? `<button class="btn btn-secondary btn-thin" data-shrink="${s.on ? 'off' : 'on'}">${s.on ? 'Turn off' : 'Turn on'}</button>` : ''}</div>
+      <p>Re-encodes saved videos as HEVC, about a third smaller, one at a time while the vault is unlocked. Each original is replaced
+      once its smaller copy has been checked. <b>This loses a little quality and cannot be undone.</b>${s.ffmpeg ? '' : ' Needs ffmpeg.'}</p>
+      ${sum ? `<p>${sum}</p>` : ''}${s.on ? now : ''}</div>`;
 }
 
 let securityMsg = '';
@@ -600,11 +627,14 @@ async function render(isPoll = false) {
     return;
   }
   const y = scrollY;
+  // TV: a background refresh must not drop the remote's focus; it goes back to the same control afterwards.
+  const tvAt = TV_ON && isPoll && focused && content.contains(focused) ? [...content.querySelectorAll(TV_TARGETS)].indexOf(focused) : -1;
   document.documentElement.classList.toggle('reading', Boolean(view.reading));   // reader: no page scrolling at all
   content.innerHTML = based(view.html);
   if (view.after) view.after();
   if (isPoll || view.keepScroll) scrollTo(0, y);
   if (view.pending) schedulePoll(() => render(true));
+  if (TV_ON) tvFocus(isPoll, tvAt);
   document.querySelectorAll('nav .menu li').forEach((li) => li.classList.toggle('active', li.firstElementChild.getAttribute('href') === location.pathname));
   if (!/^\/search\/?$/.test(here()) && document.activeElement !== searchInput) searchInput.value = '';
   if (!isPoll) refreshBadge();
@@ -644,6 +674,14 @@ document.addEventListener('click', async (e) => {
     await post('/save', { input: el.dataset.save });
     return render();
   }
+  if (el.dataset.shrink) {
+    const on = el.dataset.shrink === 'on';
+    const plays = document.createElement('video').canPlayType(HEVC);
+    if (on && !confirm((plays ? '' : 'This browser cannot play HEVC, so shrunk videos will not play here. ') +
+      'Shrink every saved video? Originals are replaced by smaller HEVC copies. This loses a little quality and cannot be undone.')) return;
+    await post('/shrink', { on });
+    return render();
+  }
   if (el.tagName === 'A') {
     const full = el.getAttribute('href');
     if (!full || !full.startsWith(BASE + '/') || el.target || el.hasAttribute('download')) return;
@@ -655,6 +693,25 @@ document.addEventListener('click', async (e) => {
   }
 });
 document.addEventListener('keydown', (e) => keyHandler && keyHandler(e));
+/* ------------------------------------------------------- TV (tv.js) */
+
+// tv.js turns TV mode on for TV browsers (or ?tv=1 for testing): bigger text, remote navigation.
+const TV_ON = Boolean(window.TV && window.TV.on);
+const TV_TARGETS = 'a[href], button, input, textarea, [tabindex]';
+// After a new page: start on its first tile/button; in the reader on the page itself (arrows turn pages, Enter goes on).
+// After a background refresh: back to the control that had focus.
+function tvFocus(isPoll, at) {
+  if (isPoll) {
+    if (at >= 0) { const el = content.querySelectorAll(TV_TARGETS)[at]; if (el) el.focus({ preventScroll: true }); }
+    return;
+  }
+  const page = document.getElementById('image-container');
+  if (page) { page.tabIndex = 0; page.setAttribute('data-tv-autofocus', ''); page.focus({ preventScroll: true }); return; }
+  const first = ['.gallery .cover', '.video-card .vthumb', '#info .buttons a', '#tag-container .tag', '#add-btn', '.container a[href], .container button']
+    .map((s) => content.querySelector(s)).find(Boolean);
+  if (first) { first.setAttribute('data-tv-autofocus', ''); setTimeout(() => window.TV.focusFirst(), 0); }
+}
+
 /* ------------------------------------------------------- nav menus */
 
 const nav = document.querySelector('nav');

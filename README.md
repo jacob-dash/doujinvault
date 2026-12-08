@@ -78,6 +78,25 @@ Set them before starting, e.g. `set VAULT_PORT=9000` in the same window, then `s
 
 Videos are saved as MP4 up to 1080p; change the `-S` line in `archive_video` in `server/vault.py` for a different quality.
 
+## Shrinking videos
+
+Videos are saved as H.264. **Shrink videos** on the **Add** page re-encodes them as HEVC (H.265), about a third
+smaller, one at a time in the background. It uses the graphics card's encoder when there is one (NVIDIA NVENC) and
+the CPU otherwise, and needs ffmpeg.
+
+- **It cannot be undone and loses a little quality.** Each original is replaced once its smaller copy has the same
+  picture size, sound tracks and length, plays from start to end without an error, and is at least 15% smaller.
+  A video that fails any of that is kept as it is.
+- It runs only while the vault is unlocked and carries on by itself at the next unlock. Turning it off, or **Lock**,
+  stops the video in progress and leaves its original untouched.
+- A video that is being watched is left alone until it has not been played for ten minutes.
+- While on, newly saved videos are shrunk too.
+- HEVC plays in Firefox 134 or newer on Windows, Safari, and most TVs and phones. Turning it on warns you when
+  the browser you are using cannot play it.
+- Like a download, the work is done on unencrypted copies in `data/tmp` (emptied on every start).
+
+The size and quality trade-off is `SHRINK_RATE` in `server/vault.py`.
+
 ## Privacy and security
 
 - The server listens on `127.0.0.1` only. Nothing on your network or the internet can reach it,

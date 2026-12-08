@@ -289,3 +289,37 @@ nav .menu li[hidden] { display: none; }
 nav .menu li.menu-lock a { display: flex; align-items: center; }
 .lock-box h2 { display: flex; align-items: center; }
 .lock-box h2 .ic { width: 18px; height: 18px; }
+
+/* ---- phones: finger-sized targets ---- */
+@media (pointer: coarse) {
+  .tag .name, .tag .count { min-height: 32px; }
+  .tag { margin: .2em; }
+  .sort .sort-type a, .sort .sort-type .sort-name { padding: .7em .9em; }
+  .pagination a, .pagination span { min-width: 40px; height: 40px; line-height: 40px; }
+  .reader-bar, .reader-bar .back, .reader-pagination a, .reader-pagination .page-number { height: 44px; }
+  .reader-pagination a { width: 44px; }
+  .btn-thin { height: 36px; line-height: 36px; }
+  nav .search input, nav .search .btn { height: 40px; }
+  #hamburger { height: 40px; width: 40px; margin: 3px 5px 3px auto; }
+  #suggest { top: 44px; }
+}
+
+/* ---- TV mode (html.tv, set by tv.js: TV browsers, or ?tv=1 for testing) ----
+   Read from across a room on a 1080p screen: zoomed 1.5x (14px text reads as 21px), and everything keeps 32px
+   (48 screen px) from the edges, which some TVs crop. Chromium multiplies vh by the zoom, hence the / var(--tvz). */
+html.tv { --tvz: 1.5; --tv-safe: 32px; zoom: var(--tvz); }
+html.tv body { padding: var(--tv-safe); min-height: calc(100vh / var(--tvz)); }
+html.tv.reading body { height: calc(100vh / var(--tvz)); }
+html.tv nav { border-radius: 5px; }
+html.tv #player-container video { max-height: calc(78vh / var(--tvz) - var(--tv-safe)); }
+html.tv #suggest { max-height: min(calc(72vh / var(--tvz)), 560px); }
+html.tv .lock-box { margin-top: calc(12vh / var(--tvz)); }
+html.tv .badge, html.tv .gallery .state, html.tv .video-card .duration, html.tv .video-card .site { font-size: 12px; }
+/* What the mouse shows on hover, the remote shows on focus. */
+html.tv .gallery:focus-within { z-index: 20; }
+html.tv .gallery:focus-within .caption { max-height: none; background: var(--bg-input); color: var(--bright); box-shadow: 0 10px 20px var(--shadow); }
+html.tv nav .menu li a:focus-visible, html.tv .sort .sort-type a:focus-visible, html.tv .pagination a:focus-visible { outline-offset: -4px !important; background: var(--bg-elevated); color: var(--bright); }
+html.tv .reader-bar :focus-visible { outline-offset: -4px !important; }
+html.tv #cover a { display: block; }
+html.tv #image-container { cursor: default; }
+html.tv #image-container:focus-visible { outline: none !important; box-shadow: none !important; }
