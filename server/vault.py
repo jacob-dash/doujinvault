@@ -140,7 +140,14 @@ CREATE TABLE IF NOT EXISTS videos(
   uploader TEXT, duration INTEGER, upload_date TEXT, saved_at INTEGER, favorite INTEGER DEFAULT 0,
   status TEXT DEFAULT 'queued', progress REAL DEFAULT 0, error TEXT,
   file TEXT, thumb_file TEXT, tags TEXT, description TEXT);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 """
+
+
+def _upgrade(db):
+    """Columns added after the first release (CREATE TABLE IF NOT EXISTS leaves an existing table as it is)."""
+    if "shrink" not in {r[1] for r in db.execute("PRAGMA table_info(videos)")}:
+        db.execute("ALTER TABLE videos ADD COLUMN shrink TEXT")     # see "shrinking videos"
 
 
 # "plain": not encrypted (as before). "locked": encrypted, waiting for the passphrase. "unlocked": running.
@@ -164,6 +171,7 @@ def db_init():
     _db = sqlite3.connect(DB_FILE, check_same_thread=False)
     _db.row_factory = sqlite3.Row
     _db.executescript(SCHEMA)
+    _upgrade(_db)
     _db.commit()
 
 
@@ -175,6 +183,7 @@ def _memory_db(src=None, blob=None):
         src.backup(db)
     db.row_factory = sqlite3.Row
     db.executescript(SCHEMA)
+    _upgrade(db)
     db.commit()
     return db
 
@@ -475,15 +484,24 @@ def start_idle_locker():
         threading.Thread(target=idle_locker, daemon=True).start()
 
 
+def kill_tree(proc):
+    """Stop a helper program and anything it started. (An ffmpeg installed by Chocolatey or Scoop is a small
+    launcher: killing only that would leave the real one running, still reading unencrypted files in TMP.)"""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
+        proc.kill()
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def lock_and_restart():
     """Lock: save, stop downloads, and end the process so the key leaves memory with it.
     start.bat starts the vault again, which comes back locked."""
     save_db()
     for p in list(_procs):
-        try:
-            p.kill()
-        except OSError:
-            pass
+        kill_tree(p)
     os._exit(LOCK_EXIT)
 
 
@@ -979,6 +997,7 @@ def _archive_video(vid, row, d):
        info.get("upload_date"), info.get("id"),
        (info.get("extractor_key") or site_of(row["url"])).lower(),
        json.dumps((info.get("tags") or [])[:40]), (info.get("description") or "")[:4000], vid))
+    _shrink_wake.set()
 
 
 def video_worker():
@@ -991,6 +1010,220 @@ def video_worker():
         finally:
             with _pending_lock:
                 _pending_v.discard(vid)
+
+
+# ----------------------------------------------------------- shrinking videos
+# Videos are saved as H.264. With "Shrink videos" on, each one is re-encoded as HEVC (H.265) at SHRINK_RATE of the
+# original's bit rate: on the graphics card when it has an encoder (NVENC), otherwise on the CPU. The original is
+# replaced only after the new copy has passed every check in _shrink_one; a video that fails one, or would not come
+# out at least SHRINK_MIN_SAVING smaller, is kept as it is and not tried again. This loses a little quality and
+# cannot be undone. Like a download, the work is done in TMP on unencrypted copies (emptied on every start).
+#   videos.shrink:  NULL not tried yet | "done:<bytes before>:<bytes after>" | "kept:<why>" | "failed:<why>"
+SHRINK_RATE = 0.7              # measured on a 1080p clip: about a third smaller, VMAF 90 against the original
+SHRINK_MIN_SAVING = 0.15
+SHRINK_QUIET_SECONDS = 600      # a video played this recently is left alone for now
+_QUIET = (subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS) if os.name == "nt" else 0
+_shrink_wake = threading.Event()
+_shrink_now = {}                # the video being worked on: id, title, progress
+_shrink_later = {}              # video id -> when to try again
+_shrink_proc = [None]
+_watched = {}                   # video id -> when it was last played
+_encoder = []
+
+
+def setting(key, default=None):
+    r = q1("SELECT value FROM settings WHERE key=?", (key,))
+    return r["value"] if r else default
+
+
+def set_setting(key, value):
+    x("INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+
+
+def have_ffmpeg():
+    return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+def _tool(cmd, on_line=None):
+    """Run ffmpeg or ffprobe (stopped on Lock, like yt-dlp). Returns (exit code, output)."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
+                            encoding="utf-8", errors="replace", creationflags=_QUIET)
+    _procs.add(proc)
+    _shrink_proc[0] = proc
+    out = []
+    try:
+        for line in proc.stdout:
+            if not (on_line and on_line(line)):
+                out.append(line)
+                del out[:-200]
+        proc.wait()
+    finally:
+        _procs.discard(proc)
+        _shrink_proc[0] = None
+    return proc.returncode, "".join(out)
+
+
+def _probe(path):
+    code, out = _tool(["ffprobe", "-v", "quiet", "-show_entries",
+                       "format=duration:stream=codec_type,codec_name,width,height,bit_rate:stream_disposition=attached_pic",
+                       "-of", "json", str(path)])
+    if code:
+        raise RuntimeError("could not read the video")
+    doc = json.loads(out)
+    streams = doc.get("streams") or []
+    return {"duration": float((doc.get("format") or {}).get("duration") or 0),
+            "video": [s for s in streams if s.get("codec_type") == "video"
+                      and not (s.get("disposition") or {}).get("attached_pic")],
+            "audio": [s.get("codec_name") for s in streams if s.get("codec_type") == "audio"]}
+
+
+def _hevc_encoder():
+    """The graphics card's encoder when a tiny test encode works on it, otherwise x265 on the CPU."""
+    if not _encoder:
+        code, _ = _tool(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=640x360:d=0.2",
+                         "-c:v", "hevc_nvenc", "-f", "null", "-"])
+        _encoder.append("hevc_nvenc" if code == 0 else "libx265")
+        print(f"Shrinking videos with {_encoder[0]}", flush=True)
+    return _encoder[0]
+
+
+def _shrink_one(vid, d):
+    """Returns what to record in videos.shrink, or None to try this video again later."""
+    row = q1("SELECT file FROM videos WHERE id=? AND status='complete'", (vid,))
+    if not row or not row["file"]:
+        return "kept:no file"
+    name = row["file"]
+    if not name.lower().endswith(".mp4"):
+        return "kept:not an MP4"
+    if time.monotonic() - _watched.get(vid, -1e9) < SHRINK_QUIET_SECONDS:
+        return None
+    found = store.open("videos", vid, name)
+    if not found or not found[0]:
+        return "kept:file missing"
+    size, read = found
+    src, out = d / "src.mp4", d / "out.mp4"
+    with open(src, "wb") as f:
+        for chunk in read(0, size):
+            f.write(chunk)
+    old = _probe(src)
+    if len(old["video"]) != 1:
+        return "kept:not a single video track"
+    v, dur = old["video"][0], old["duration"]
+    if v.get("codec_name") != "h264":
+        return f"kept:already {v.get('codec_name')}"
+    if dur <= 0:
+        return "kept:unknown length"
+    rate = int(v.get("bit_rate") or 0) or int(size * 8 / dur)
+    target = max(int(rate * SHRINK_RATE), 150_000)
+    if _hevc_encoder() == "hevc_nvenc":
+        quality = ["-c:v", "hevc_nvenc", "-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", "26", "-b:v", "0",
+                   "-spatial-aq", "1", "-temporal-aq", "1", "-rc-lookahead", "32", "-multipass", "fullres",
+                   "-bf", "4", "-b_ref_mode", "middle"]
+    else:
+        quality = ["-c:v", "libx265", "-preset", "medium", "-crf", "24", "-x265-params", "log-level=error"]
+
+    def progress(line):
+        m = re.match(r"out_time_(?:us|ms)=(\d+)", line)
+        if m:
+            _shrink_now["progress"] = round(min(int(m[1]) / 1e6 / dur * 100, 99.0), 1)
+        # True for a "-progress" line, so only real messages are kept as the log
+        return bool(re.match(r"(frame|fps|stream_\w+|bitrate|total_size|out_time\w*|dup_frames|drop_frames|speed|progress)=", line))
+
+    code, log = _tool(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(src), "-map", "0:v:0", "-map", "0:a?",
+                       *quality, "-maxrate", str(target), "-bufsize", str(target * 2), "-pix_fmt", "yuv420p",
+                       "-tag:v", "hvc1", "-c:a", "copy", "-map_metadata", "0", "-movflags", "+faststart",
+                       "-progress", "pipe:1", "-nostats", str(out)], progress)
+    if setting("shrink") != "on":
+        return None
+    if code:
+        return "failed:" + (log.strip().splitlines() or ["ffmpeg failed"])[-1][:200]
+    # The checks. Same picture size, same sound tracks, same length, and it plays from start to end without an error.
+    new = _probe(out)
+    same = (len(new["video"]) == 1 and new["video"][0].get("codec_name") == "hevc"
+            and (new["video"][0].get("width"), new["video"][0].get("height")) == (v.get("width"), v.get("height"))
+            and new["audio"] == old["audio"] and abs(new["duration"] - dur) <= max(1.0, dur * 0.005))
+    if not same:
+        return "kept:the smaller copy did not match the original"
+    _shrink_now["progress"] = 99.5
+    code, log = _tool(["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-i", str(out), "-map", "0", "-f", "null", "-"])
+    if setting("shrink") != "on":
+        return None
+    if code or log.strip():
+        return "kept:the smaller copy did not play through"
+    new_size = out.stat().st_size
+    if new_size > size * (1 - SHRINK_MIN_SAVING):
+        return f"kept:only {max(round((1 - new_size / size) * 100), 0)}% smaller"
+    if time.monotonic() - _watched.get(vid, -1e9) < SHRINK_QUIET_SECONDS:
+        return None
+    if not q1("SELECT 1 FROM videos WHERE id=? AND status='complete' AND file=?", (vid, name)):
+        return None                     # deleted meanwhile
+    try:
+        store.put_file("videos", vid, name, out)        # takes the original's place in one step
+    except OSError:                     # Windows: the original is open, someone is watching it
+        if store.cipher:
+            p = store.epath("videos", vid, name)
+            p.with_name(p.name + ".part").unlink(missing_ok=True)
+        return None
+    if not q1("SELECT 1 FROM videos WHERE id=?", (vid,)):
+        store.remove("videos", vid)     # deleted in that last moment
+    return f"done:{size}:{new_size}"
+
+
+def shrink_worker():
+    while True:
+        _shrink_wake.wait(60)
+        _shrink_wake.clear()
+        while state["mode"] != "locked" and have_ffmpeg() and setting("shrink") == "on":
+            now = time.monotonic()
+            wait = [v for v, t in _shrink_later.items() if t > now]
+            row = q1(f"""SELECT id, title FROM videos WHERE status='complete' AND shrink IS NULL
+                         AND id NOT IN ({",".join("?" * len(wait))}) ORDER BY id LIMIT 1""", wait)
+            if not row:
+                break
+            vid, d = row["id"], TMP / f"s{row['id']}"
+            shutil.rmtree(d, ignore_errors=True)
+            d.mkdir(parents=True)
+            _shrink_now.update(id=vid, title=row["title"], progress=0)
+            try:
+                result = _shrink_one(vid, d)
+            except Exception as e:
+                print(f"Could not shrink video {vid}: {type(e).__name__}: {e}", flush=True)
+                result = "failed:" + str(e)[:200]
+            finally:
+                shutil.rmtree(d, ignore_errors=True)
+                _shrink_now.clear()
+            if result is None:
+                _shrink_later[vid] = time.monotonic() + SHRINK_QUIET_SECONDS
+            else:
+                x("UPDATE videos SET shrink=? WHERE id=?", (result, vid))
+
+
+def set_shrink(on):
+    if on and not have_ffmpeg():
+        raise RuntimeError("ffmpeg is not installed")
+    set_setting("shrink", "on" if on else "off")
+    if on:
+        x("UPDATE videos SET shrink=NULL WHERE shrink LIKE 'failed:%'")     # another go at the ones that broke
+        _shrink_later.clear()
+        _shrink_wake.set()
+    elif _shrink_proc[0]:
+        kill_tree(_shrink_proc[0])
+
+
+def shrink_view():
+    out = {"on": setting("shrink") == "on", "ffmpeg": have_ffmpeg(), "total": 0, "done": 0, "kept": 0,
+           "before": 0, "after": 0, "now": dict(_shrink_now) or None}
+    for r in q("SELECT shrink FROM videos WHERE status='complete'"):
+        out["total"] += 1
+        kind, _, rest = (r["shrink"] or "").partition(":")
+        if kind == "done":
+            before, _, after = rest.partition(":")
+            out["done"] += 1
+            out["before"] += int(before)
+            out["after"] += int(after)
+        elif kind:
+            out["kept"] += 1
+    return out
 
 
 def save_input(text):
@@ -1182,7 +1415,8 @@ def stats_view():
 def queue_view():
     return {"galleries": [gallery_item(r) for r in
                           q("SELECT * FROM galleries WHERE status!='complete' ORDER BY saved_at")],
-            "videos": [video_item(r) for r in q("SELECT * FROM videos WHERE status!='complete' ORDER BY saved_at")]}
+            "videos": [video_item(r) for r in q("SELECT * FROM videos WHERE status!='complete' ORDER BY saved_at")],
+            "shrink": shrink_view()}
 
 
 def remove_failed():
@@ -1353,7 +1587,11 @@ class Handler(BaseHTTPRequestHandler):
         method = "GET" if self.command == "HEAD" else self.command
         body = self.body_json() if method in ("POST", "DELETE") else {}
 
-        if path.startswith("/api/"):
+        # A guest-link holder's read (marked by NewsMap) is not use: it must not hold the idle lock off.
+        # Trusting the mark is safe: a forged one can only make the vault lock sooner.
+        if self.headers.get("x-vault-guest") == "1":
+            pass
+        elif path.startswith("/api/"):
             first = path[5:].strip("/").split("/")[0]
             # ?wake=1: a click on the lock screen (through NewsMap's GitHub gate), which is use like any other.
             if ((method, first) not in BACKGROUND_POLLS and path.rstrip("/") != "/api/vault/state") or p.get("wake") == "1":
@@ -1371,6 +1609,8 @@ class Handler(BaseHTTPRequestHandler):
                 found = None
             if not found:
                 return self.send_json({"error": "not found"}, 404)
+            if m[1] == "videos" and m[3].lower().endswith(MEDIA_EXT):
+                _watched[int(m[2])] = time.monotonic()      # being played: not replaced under the player
             # Encrypted: never let the browser keep decrypted copies in its disk cache.
             cache = "no-store" if store.cipher else "private, max-age=86400"
             return self.send_stream(m[3], *found, cache)
@@ -1425,6 +1665,11 @@ class Handler(BaseHTTPRequestHandler):
         elif method == "POST":
             if parts == ["save"]:
                 return self.send_json({"saved": save_input(str(body.get("input", "")))})
+            if parts == ["shrink"]:
+                if self.headers.get("x-vault-guest") == "1":
+                    return self.send_json({"error": "forbidden"}, 403)
+                set_shrink(body.get("on") is True)
+                return self.send_json(shrink_view())
             if len(parts) == 3 and parts[1].isdigit() and parts[2] == "favorite" and head in ("galleries", "videos"):
                 x(f"UPDATE {head} SET favorite = 1 - favorite WHERE id=?", (int(parts[1]),))
                 r = q1(f"SELECT favorite FROM {head} WHERE id=?", (int(parts[1]),))
@@ -1555,6 +1800,7 @@ def start_engine():
         video_q.put(r["id"])
     threading.Thread(target=gallery_worker, daemon=True).start()
     threading.Thread(target=video_worker, daemon=True).start()
+    threading.Thread(target=shrink_worker, daemon=True).start()
     if state["mode"] == "unlocked":
         threading.Thread(target=db_saver, daemon=True).start()
         threading.Thread(target=migrate_files, daemon=True).start()
