@@ -37,6 +37,7 @@ DATA = Path(os.environ.get("VAULT_DATA", ROOT.parent / "data")).resolve()
 GALLERIES = DATA / "galleries"
 FIRST_ID = 900_000_000          # far above any real gallery number
 LOCAL = "local"                 # galleries.media_id marker for "has no source page"
+REMOVE_BATCH = 25               # --remove commits after this many galleries
 IMAGES = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 TAG_TYPES = ("tag", "artist", "group", "parody", "character", "language", "category")
 SUFFIX = re.compile(r"_[A-Za-z0-9]{7}(?=$|\.)")   # the old app's "same name uploaded again" marker
@@ -203,13 +204,18 @@ def main():
 
     if a.remove:
         ids = [r[0] for r in db.execute("SELECT id FROM galleries WHERE media_id=?", (LOCAL,))]
-        with db:
-            for gid in ids:
-                db.execute("DELETE FROM pages WHERE gallery_id=?", (gid,))
-                db.execute("DELETE FROM gallery_tags WHERE gallery_id=?", (gid,))
-                db.execute("DELETE FROM galleries WHERE id=?", (gid,))
-        for gid in ids:
-            shutil.rmtree(GALLERIES / str(gid), ignore_errors=True)
+        # A few galleries per transaction, their folders right after: the running vault is never kept waiting
+        # on one long write, and a run that is stopped half way has removed whole galleries only (run it again
+        # for the rest).
+        for start in range(0, len(ids), REMOVE_BATCH):
+            batch = ids[start:start + REMOVE_BATCH]
+            with db:
+                for gid in batch:
+                    db.execute("DELETE FROM pages WHERE gallery_id=?", (gid,))
+                    db.execute("DELETE FROM gallery_tags WHERE gallery_id=?", (gid,))
+                    db.execute("DELETE FROM galleries WHERE id=?", (gid,))
+            for gid in batch:
+                shutil.rmtree(GALLERIES / str(gid), ignore_errors=True)
         print(f"Removed {len(ids)} imported galleries.")
         return
     if not a.folder or not Path(a.folder).is_dir():

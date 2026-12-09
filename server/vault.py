@@ -120,6 +120,7 @@ SECURITY_HEADERS = {
 
 _db_lock = threading.RLock()
 _db = None
+DB_BUSY_SECONDS = 30     # how long a write waits for another program's write to vault.db (plain vaults only)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS galleries(
@@ -168,7 +169,10 @@ def db_init():
         return
     GALLERIES.mkdir(exist_ok=True)
     VIDEOS.mkdir(exist_ok=True)
-    _db = sqlite3.connect(DB_FILE, check_same_thread=False)
+    # An unencrypted vault shares vault.db with import_zips.py and match_nhentai.py, which may run while the
+    # vault is up. Wait for their writes (DB_BUSY_SECONDS) instead of answering "database is locked" after
+    # sqlite3's default 5 s. An encrypted vault keeps its index in memory and shares it with nobody.
+    _db = sqlite3.connect(DB_FILE, check_same_thread=False, timeout=DB_BUSY_SECONDS)
     _db.row_factory = sqlite3.Row
     _db.executescript(SCHEMA)
     _upgrade(_db)
