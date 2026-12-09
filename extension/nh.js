@@ -9,7 +9,10 @@
   let scanTimer = null;
   let pollTimer = null;
 
-  const pageGalleryId = () => (location.pathname.match(/^\/g\/(\d+)\/?$/) || [])[1];
+  // /g/<id>/ is the gallery page, /g/<id>/<page>/ the reader: both save the whole gallery
+  const pathMatch = () => location.pathname.match(/^\/g\/(\d+)(?:\/(\d+))?\/?$/) || [];
+  const pageGalleryId = () => pathMatch()[1];
+  const onReaderPage = () => Boolean(pathMatch()[2]);
   const tileId = (a) => (a.getAttribute('href').match(/^\/g\/(\d+)\//) || [])[1];
 
   function label(id) {
@@ -45,6 +48,20 @@
       b.addEventListener('click', (e) => onClick(b.dataset.dvId, e));
       bar.appendChild(b);
     }
+    // the reader has no button bar: use a floating button, kept in step with SPA page changes
+    let float = document.querySelector('.dv-float');
+    if (gid && onReaderPage()) {
+      if (!float) {
+        float = document.createElement('button');
+        float.type = 'button';
+        float.className = 'dv-float';
+        float.addEventListener('click', (e) => onClick(float.dataset.dvId, e));
+        document.body.appendChild(float);
+      }
+      float.dataset.dvId = gid;
+    } else if (float) {
+      float.remove();
+    }
     document.querySelectorAll('.gallery > a.cover[href^="/g/"]').forEach((a) => {
       const id = tileId(a);
       if (!id) return;
@@ -61,10 +78,11 @@
   }
 
   function paint() {
-    document.querySelectorAll('.dv-main, .dv-tile').forEach((b) => {
+    document.querySelectorAll('.dv-main, .dv-tile, .dv-float').forEach((b) => {
       const l = label(b.dataset.dvId);
-      const main = b.classList.contains('dv-main');
-      const cls = (main ? 'btn btn-secondary dv-main ' : 'dv-tile ') + l.cls;
+      const float = b.classList.contains('dv-float');
+      const main = float || b.classList.contains('dv-main');
+      const cls = (float ? 'dv-float ' : main ? 'btn btn-secondary dv-main ' : 'dv-tile ') + l.cls;
       const text = main ? '⤓ ' + l.text
         : l.cls === 'dv-done' ? '✓' : l.cls === 'dv-busy' ? '…' : l.cls === 'dv-err' ? '!' : '⤓';
       if (b.className !== cls) b.className = cls;
@@ -100,7 +118,7 @@
 
   new MutationObserver((muts) => {
     // Ignore our own edits, otherwise painting would retrigger the observer forever.
-    if (muts.every((m) => m.target.closest && m.target.closest('.dv-main, .dv-tile'))) return;
+    if (muts.every((m) => m.target.closest && m.target.closest('.dv-main, .dv-tile, .dv-float'))) return;
     clearTimeout(scanTimer);
     scanTimer = setTimeout(scan, 400);
   }).observe(document.body, { childList: true, subtree: true });

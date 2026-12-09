@@ -6,18 +6,21 @@ Everything is stored under ../data (override with the VAULT_DATA env var):
     data/vault.db                    sqlite index
     data/galleries/<id>/<files>      pages, page thumbnails, cover
     data/videos/<id>/video.*         video, thumbnail, yt-dlp info json
+    data/images/<id>/o.<ext>, t.webp an uploaded picture and its thumbnail (the Images page)
 
 Once encrypted (see vaultcrypt.py) the layout is instead:
 
     data/vault.key.json              the data key, wrapped by your passphrase
     data/vault.db.enc                the index; while unlocked it lives in memory only
-    data/store/<hmac>/<hmac>         every gallery and video file, AES-256-GCM
+    data/store/<hmac>/<hmac>         every gallery, video and image file, AES-256-GCM
     data/inbox.key.json              public key for links added while locked (its private half sealed)
     data/inbox.enc                   links added while locked, sealed to that key; queued at the next unlock
     data/vault.key.dpapi             the data key again, wrapped by this Windows account (GitHub unlock only)
 """
+import hashlib
 import hmac
 import html
+import io
 import json
 import mimetypes
 import os
@@ -53,6 +56,7 @@ WEB = ROOT / "web"
 DATA = Path(os.environ.get("VAULT_DATA", ROOT.parent / "data")).resolve()
 GALLERIES = DATA / "galleries"
 VIDEOS = DATA / "videos"
+IMAGES = DATA / "images"
 DB_FILE = DATA / "vault.db"
 KEY_FILE = DATA / "vault.key.json"
 DB_ENC = DATA / "vault.db.enc"
@@ -142,6 +146,12 @@ CREATE TABLE IF NOT EXISTS videos(
   status TEXT DEFAULT 'queued', progress REAL DEFAULT 0, error TEXT,
   file TEXT, thumb_file TEXT, tags TEXT, description TEXT);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS images(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, sha256 TEXT UNIQUE, file TEXT, width INTEGER, height INTEGER,
+  size INTEGER, thumb_file TEXT, thumb_w INTEGER, thumb_h INTEGER, name TEXT, source TEXT,
+  saved_at INTEGER, favorite INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS image_tags(image_id INTEGER, tag TEXT, PRIMARY KEY(image_id, tag));
+CREATE INDEX IF NOT EXISTS it_tag ON image_tags(tag);
 """
 
 
@@ -399,7 +409,7 @@ def drain_inbox():
 def migrate_files():
     """Encrypt files still in the old plain folders, one at a time, removing each plain copy once its
     encrypted copy is safely on disk. Safe to interrupt: it carries on at the next unlock."""
-    work = [(kind, d) for kind, root in (("galleries", GALLERIES), ("videos", VIDEOS)) if root.is_dir()
+    work = [(kind, d) for kind, root in (("galleries", GALLERIES), ("videos", VIDEOS), ("images", IMAGES)) if root.is_dir()
             for d in root.iterdir() if d.is_dir() and d.name.isdigit()]
     if not work:
         return
@@ -427,7 +437,7 @@ def migrate_files():
             d.rmdir()
         except OSError:
             pass
-    for root in (GALLERIES, VIDEOS):
+    for root in (GALLERIES, VIDEOS, IMAGES):
         try:
             root.rmdir()
         except OSError:
@@ -1251,6 +1261,208 @@ def save_input(text):
     return out
 
 
+# ---------------------------------------------------------------------- images
+# The Images page: pictures dropped straight into the vault, tagged booru-style (one word per tag, underscores for
+# spaces, "artist:name" works as a plain tag). Each picture is stored as is (o.<ext>, so a download is the original
+# file) plus a small WebP thumbnail (t.webp), both through the Store, so an encrypted vault encrypts them too.
+# Duplicates are found by SHA-256 and only get the new tags.
+
+IMAGE_MAX = 64 * 1024 * 1024
+IMAGE_FORMATS = {"JPEG": "jpg", "PNG": "png", "GIF": "gif", "WEBP": "webp", "AVIF": "avif", "BMP": "bmp"}
+mimetypes.add_type("image/avif", ".avif")
+THUMB = 360                     # thumbnails fit 360 wide by 1080 tall
+IMAGE_PER_PAGE = 60
+TAG_RE = re.compile(r"[^\s,]+")
+
+
+def _pil():
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        raise RuntimeError("The Images page needs Pillow: python -m pip install pillow") from None
+    return Image, ImageOps
+
+
+def parse_tags(text):
+    """Booru style: whitespace or commas between tags. Lower case; a leading "-" (search's "not") is dropped."""
+    out = []
+    for t in TAG_RE.findall(str(text or "").lower()):
+        t = t.lstrip("-")[:80]
+        if t and t not in out:
+            out.append(t)
+    return out[:200]
+
+
+def tag_image(iid, add=(), remove=()):
+    with _db_lock:
+        for t in remove:
+            _db.execute("DELETE FROM image_tags WHERE image_id=? AND tag=?", (iid, t))
+        for t in add:
+            _db.execute("INSERT OR IGNORE INTO image_tags(image_id, tag) VALUES(?,?)", (iid, t))
+        _db.commit()
+
+
+def add_image(data, name="", tags="", source=""):
+    if not data:
+        raise ValueError("empty file")
+    digest = hashlib.sha256(data).hexdigest()
+    found = q1("SELECT id FROM images WHERE sha256=?", (digest,))
+    if found:
+        tag_image(found["id"], parse_tags(tags))
+        return {"id": found["id"], "duplicate": True}
+    Image, ImageOps = _pil()
+    try:
+        im = Image.open(io.BytesIO(data))
+        ext = IMAGE_FORMATS.get(im.format)
+        if not ext:
+            raise ValueError
+        im.seek(0)                                  # an animated GIF/WebP: the first frame
+        im = ImageOps.exif_transpose(im)            # a phone photo shows the way up it was taken
+        w, h = im.size
+        im = im.convert("RGBA" if im.mode in ("RGBA", "LA", "P", "PA") else "RGB")
+        im.thumbnail((THUMB, THUMB * 3))
+        buf = io.BytesIO()
+        im.save(buf, "WEBP", quality=80, method=4)
+    except (ValueError, OSError, SyntaxError, Image.DecompressionBombError):
+        raise ValueError("not a picture the vault can read (JPEG, PNG, GIF, WebP, AVIF or BMP)") from None
+    thumb = buf.getvalue()
+    name = re.sub(r"[\x00-\x1f]", "", str(name or ""))[:200]
+    try:
+        cur = x("""INSERT INTO images(sha256, file, width, height, size, thumb_file, thumb_w, thumb_h, name, source,
+                   saved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (digest, f"o.{ext}", w, h, len(data), "t.webp", im.width, im.height, name,
+                 str(source or "")[:500] or None, int(time.time())))
+    except sqlite3.IntegrityError:                  # the same picture arriving twice at once
+        found = q1("SELECT id FROM images WHERE sha256=?", (digest,))
+        tag_image(found["id"], parse_tags(tags))
+        return {"id": found["id"], "duplicate": True}
+    iid = cur.lastrowid
+    try:
+        store.write("images", iid, f"o.{ext}", data)
+        store.write("images", iid, "t.webp", thumb)
+    except Exception:
+        delete_images([iid])
+        raise
+    tag_image(iid, parse_tags(tags))
+    return {"id": iid, "duplicate": False}
+
+
+def delete_images(ids):
+    ids = [int(i) for i in ids]
+    with _db_lock:
+        for iid in ids:
+            _db.execute("DELETE FROM image_tags WHERE image_id=?", (iid,))
+            _db.execute("DELETE FROM images WHERE id=?", (iid,))
+        _db.commit()
+    for iid in ids:
+        store.remove("images", iid)
+    return len(ids)
+
+
+def image_where(query):
+    """tag, -tag, prefix* (any tag starting so), untagged, fav. All of them must hold."""
+    where, args = [], []
+    for tok in str(query or "").lower().split():
+        neg = tok.startswith("-") and len(tok) > 1
+        tok = tok.lstrip("-") if neg else tok
+        if tok == "untagged":
+            cond = "NOT EXISTS(SELECT 1 FROM image_tags it WHERE it.image_id=i.id)"
+        elif tok in ("fav", "favorite", "favorites"):
+            cond = "i.favorite=1"
+        else:
+            if tok.endswith("*") and len(tok) > 1:
+                op, val = "LIKE ? ESCAPE '\\'", re.sub(r"([%_\\])", r"\\\1", tok[:-1]) + "%"
+            else:
+                op, val = "=?", tok
+            cond = f"EXISTS(SELECT 1 FROM image_tags it WHERE it.image_id=i.id AND it.tag {op})"
+            args.append(val)
+        where.append(("NOT " if neg else "") + cond)
+    return where, args
+
+
+IMAGE_SORTS = {"recent": "i.id DESC", "oldest": "i.id", "random": "RANDOM()", "big": "i.width * i.height DESC, i.id DESC"}
+
+
+def image_item(r):
+    base = f"/media/images/{r['id']}/"
+    return {"id": r["id"], "src": base + r["file"], "thumb": base + r["thumb_file"], "width": r["width"],
+            "height": r["height"], "thumb_w": r["thumb_w"], "thumb_h": r["thumb_h"], "size": r["size"],
+            "favorite": bool(r["favorite"]), "saved_at": r["saved_at"]}
+
+
+def tag_counts(tags):
+    if not tags:
+        return []
+    marks = ",".join("?" * len(tags))
+    return q(f"SELECT tag, COUNT(*) AS count FROM image_tags WHERE tag IN ({marks}) GROUP BY tag "
+             "ORDER BY count DESC, tag", list(tags))
+
+
+def list_images(p):
+    where, args = image_where(p.get("q"))
+    w = ("WHERE " + " AND ".join(where)) if where else ""
+    page = max(int(p.get("page") or 1), 1)
+    total = q1(f"SELECT COUNT(*) c FROM images i {w}", args)["c"]
+    rows = q(f"SELECT i.*, (SELECT group_concat(tag, ' ') FROM image_tags WHERE image_id=i.id) AS tag_text FROM images i {w} ORDER BY {IMAGE_SORTS.get(p.get('sort'), IMAGE_SORTS['recent'])} "
+             "LIMIT ? OFFSET ?", args + [IMAGE_PER_PAGE, (page - 1) * IMAGE_PER_PAGE])
+    # the sidebar: the tags of the pictures on this page, most used first (as a booru shows them)
+    ids = [r["id"] for r in rows]
+    shown = [r["tag"] for r in q(f"SELECT DISTINCT tag FROM image_tags WHERE image_id IN ({','.join('?' * len(ids))})",
+                                   ids)] if ids else []
+    return {"result": [{**image_item(r), "tags": r["tag_text"] or ""} for r in rows], "total": total, "page": page,
+            "num_pages": max((total + IMAGE_PER_PAGE - 1) // IMAGE_PER_PAGE, 1),
+            "tags": tag_counts(shown)[:40], "all": q1("SELECT COUNT(*) c FROM images")["c"]}
+
+
+def image_detail(iid, p):
+    r = q1("SELECT * FROM images WHERE id=?", (iid,))
+    if not r:
+        return None
+    out = image_item(r)
+    out.update(name=r["name"], source=r["source"],
+               tags=tag_counts([t["tag"] for t in q("SELECT tag FROM image_tags WHERE image_id=?", (iid,))]))
+    # neighbours in the list it was opened from (newest first unless that list was oldest first)
+    where, args = image_where(p.get("q"))
+    w = " AND ".join(where + [""])
+    older = q1(f"SELECT id FROM images i WHERE {w} i.id<? ORDER BY i.id DESC LIMIT 1", args + [iid])
+    newer = q1(f"SELECT id FROM images i WHERE {w} i.id>? ORDER BY i.id LIMIT 1", args + [iid])
+    nxt, prv = (newer, older) if p.get("sort") == "oldest" else (older, newer)
+    out["next"], out["prev"] = nxt and nxt["id"], prv and prv["id"]
+    return out
+
+
+def image_tag_suggest(term):
+    term = str(term or "").lower().lstrip("-")
+    if not term:
+        return []
+    like = re.sub(r"([%_\\])", r"\\\1", term)
+    return q("""SELECT tag, COUNT(*) AS count FROM image_tags WHERE tag LIKE ? ESCAPE '\\' GROUP BY tag
+                ORDER BY (tag LIKE ? ESCAPE '\\') DESC, count DESC, tag LIMIT 10""", (f"%{like}%", f"{like}%"))
+
+
+def images_bulk(body):
+    ids = [int(i) for i in body.get("ids") or [] if isinstance(i, int)][:5000]
+    if body.get("delete") is True:
+        return {"deleted": delete_images(ids)}
+    add, remove = parse_tags(body.get("add")), parse_tags(body.get("remove"))
+    for iid in ids:
+        tag_image(iid, add, remove)
+    return {"changed": len(ids)}
+
+
+def image_edit(iid, body):
+    if not q1("SELECT id FROM images WHERE id=?", (iid,)):
+        return None
+    if "tags" in body:
+        with _db_lock:
+            _db.execute("DELETE FROM image_tags WHERE image_id=?", (iid,))
+            _db.commit()
+        tag_image(iid, parse_tags(body.get("tags")))
+    if "source" in body:
+        x("UPDATE images SET source=? WHERE id=?", (str(body.get("source") or "").strip()[:500] or None, iid))
+    return image_detail(iid, {})
+
+
 # ------------------------------------------------------------------- api views
 
 def gallery_item(r):
@@ -1412,6 +1624,7 @@ def status_view(p):
 def stats_view():
     return {"mode": state["mode"], "galleries": q1("SELECT COUNT(*) c FROM galleries WHERE status='complete'")["c"],
             "videos": q1("SELECT COUNT(*) c FROM videos WHERE status='complete'")["c"],
+            "images": q1("SELECT COUNT(*) c FROM images")["c"],
             "pending": q1("SELECT (SELECT COUNT(*) FROM galleries WHERE status IN ('queued','downloading'))"
                           " + (SELECT COUNT(*) FROM videos WHERE status IN ('queued','downloading')) c")["c"]}
 
@@ -1565,8 +1778,28 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         return data if isinstance(data, dict) else {}
 
+    def body_raw(self, limit):
+        """A whole request body that is not JSON (an uploaded picture), up to limit bytes."""
+        try:
+            n = int(self.headers.get("Content-Length") or -1)
+        except ValueError:
+            n = -1
+        if n < 0 or n > limit:
+            self.close_connection = True
+            raise ValueError("file too large (64 MB at most)" if n > limit else "missing Content-Length")
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.rfile.read(min(1024 * 1024, n - len(buf)))
+            if not chunk:
+                raise ConnectionError("upload cut short")
+            buf += chunk
+        return bytes(buf)
+
     # -- routing
     def route(self):
+        if self.command == "POST" and self.path.split("?")[0].rstrip("/").endswith("/images/upload"):
+            # An upload's body may go unread (refused, locked): never let it be taken for the next request.
+            self.close_connection = True
         if not self.allowed():
             return self.send_json({"error": "forbidden"}, 403)
         # Liveness for the status page (Nova's monitor): says only that the vault is running. Locked or not, what it
@@ -1589,7 +1822,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.unquote(url.path)
         p = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
         method = "GET" if self.command == "HEAD" else self.command
-        body = self.body_json() if method in ("POST", "DELETE") else {}
+        upload = method == "POST" and path.rstrip("/") == "/api/images/upload"
+        body = self.body_json() if method in ("POST", "DELETE") and not upload else {}
 
         # A guest-link holder's read (marked by NewsMap) is not use: it must not hold the idle lock off.
         # Trusting the mark is safe: a forged one can only make the vault lock sooner.
@@ -1606,7 +1840,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/media/"):
             if state["mode"] == "locked":
                 return self.send_json(LOCKED, 423)
-            m = re.fullmatch(r"/media/(galleries|videos)/(\d{1,12})/([^/\\]+)", path)
+            m = re.fullmatch(r"/media/(galleries|videos|images)/(\d{1,12})/([^/\\]+)", path)
             try:
                 found = m and store.open(m[1], int(m[2]), m[3])
             except ValueError:      # not a plain file name (see safe_name)
@@ -1658,6 +1892,13 @@ class Handler(BaseHTTPRequestHandler):
             if head == "videos" and len(parts) == 2 and parts[1].isdigit():
                 r = q1("SELECT * FROM videos WHERE id=?", (int(parts[1]),))
                 return self.send_json(video_item(r) if r else {"error": "not found"}, 200 if r else 404)
+            if parts == ["images"]:
+                return self.send_json(list_images(p))
+            if parts == ["images", "tags"]:
+                return self.send_json(image_tag_suggest(p.get("term")))
+            if head == "images" and len(parts) == 2 and parts[1].isdigit():
+                r = image_detail(int(parts[1]), p)
+                return self.send_json(r or {"error": "not found"}, 200 if r else 404)
             if parts == ["suggest"]:
                 return self.send_json(suggest_view(p))
             if parts == ["status"]:
@@ -1669,18 +1910,31 @@ class Handler(BaseHTTPRequestHandler):
         elif method == "POST":
             if parts == ["save"]:
                 return self.send_json({"saved": save_input(str(body.get("input", "")))})
+            if parts == ["images", "upload"]:
+                try:
+                    return self.send_json(add_image(self.body_raw(IMAGE_MAX), p.get("name"), p.get("tags"), p.get("source")))
+                except ValueError as e:     # not a picture, too large: the sender's problem, not a server error
+                    return self.send_json({"error": str(e)}, 400)
+            if parts == ["images", "bulk"]:
+                return self.send_json(images_bulk(body))
+            if head == "images" and len(parts) == 2 and parts[1].isdigit():
+                r = image_edit(int(parts[1]), body)
+                return self.send_json(r or {"error": "not found"}, 200 if r else 404)
             if parts == ["shrink"]:
                 if self.headers.get("x-vault-guest") == "1":
                     return self.send_json({"error": "forbidden"}, 403)
                 set_shrink(body.get("on") is True)
                 return self.send_json(shrink_view())
-            if len(parts) == 3 and parts[1].isdigit() and parts[2] == "favorite" and head in ("galleries", "videos"):
+            if len(parts) == 3 and parts[1].isdigit() and parts[2] == "favorite" and head in ("galleries", "videos", "images"):
                 x(f"UPDATE {head} SET favorite = 1 - favorite WHERE id=?", (int(parts[1]),))
                 r = q1(f"SELECT favorite FROM {head} WHERE id=?", (int(parts[1]),))
                 return self.send_json({"favorite": bool(r and r["favorite"])})
         elif method == "DELETE":
             if parts == ["queue", "failed"]:
                 return self.send_json(remove_failed())
+            if head == "images" and len(parts) == 2 and parts[1].isdigit():
+                delete_images([int(parts[1])])
+                return self.send_json({"deleted": True})
             if len(parts) == 2 and parts[1].isdigit() and head in ("galleries", "videos"):
                 rid = int(parts[1])
                 if head == "galleries":

@@ -7,6 +7,7 @@ them in a fast local library: no account, no cloud, nothing leaves your machine.
 - **Firefox addon** for one-click saving (also works in Firefox-based browsers such as Mullvad Browser and LibreWolf)
 - **Local library** with search, tags, artists, characters, parodies, groups, favorites and a reader
 - **Videos** from YouTube, xvideos and anything else [yt-dlp](https://github.com/yt-dlp/yt-dlp) supports
+- **Images**: drop, paste or upload pictures (or a whole folder) and tag them booru-style
 - **Optional encryption at rest** (AES-256-GCM) with a passphrase lock screen and auto-lock
 - **Zip import** for galleries you already have on disk
 - **No dependencies on the server side** beyond the Python standard library and `cryptography`
@@ -61,6 +62,9 @@ After changing anything in `extension/`, run `build-xpi.ps1` to rebuild `dist\do
 - **YouTube / xvideos**: a `Save to Vault` button floats in the bottom-right corner of video pages.
 - **Anything else**: right-click a link or page -> **Save to DoujinVault**, or paste links / gallery IDs
   on the library's **Add** page (works without the addon).
+- **Images**: drag pictures onto the Images page, paste one, or use Upload / Folder (64 MB per file; Pillow
+  makes the thumbnails). Tags are single words (`long_hair`, `artist:name`); search with `tag`, `-tag`, `pre*`,
+  `untagged` and `fav`. **Select** tags or deletes many at once. Duplicates are recognised and only get the new tags.
 - **Library**: search with `artist:name`, `tag:"full color"`, `-excluded` or a gallery number; browse
   Tags / Artists / Characters / Parodies / Groups; mark Favorites; read with a click or the arrow keys.
 
