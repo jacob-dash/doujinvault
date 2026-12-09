@@ -42,7 +42,8 @@ async function api(path, opts) {
 // Much of what the API returns came from nhentai or a video site. Fields that are meant to be numbers are put
 // into the page unescaped (sizes, page counts, progress), so anything else in them is dropped here.
 const NUM_KEYS = new Set(['id', 'num_pages', 'pages_done', 'thumb_w', 'thumb_h', 'cover_w', 'cover_h', 'w', 'h', 'tw',
-  'th', 'n', 'progress', 'duration', 'count', 'total', 'page', 'saved_at', 'done', 'galleries', 'videos', 'pending', 'inbox']);
+  'th', 'n', 'progress', 'duration', 'count', 'total', 'page', 'saved_at', 'done', 'galleries', 'videos', 'pending', 'inbox',
+  'width', 'height', 'size', 'prev', 'next', 'all', 'images']);
 function numbersOnly(x) {
   if (Array.isArray(x)) return x.map(numbersOnly);
   if (!x || typeof x !== 'object') return x;
@@ -393,8 +394,10 @@ async function reader(id, n) {
         go((e.clientX - r.left) < r.width * 0.35 ? n - 1 : n + 1);
       });
       content.querySelectorAll('[data-jump]').forEach((b) => b.addEventListener('click', () => {
-        const p = parseInt(prompt(`Jump to page (1-${total})`, n), 10);
-        if (p >= 1 && p <= total) navigate(href(p));
+        ask({ title: 'Jump to page', text: `1 to ${total}`, ok: 'Go', input: { type: 'number', value: n, min: 1, max: total } }).then((v) => {
+          const p = parseInt(v, 10);
+          if (p >= 1 && p <= total) navigate(href(p));
+        });
       }));
     },
     keepScroll: false,
@@ -571,7 +574,8 @@ function securityEvents() {
     if (f.a.value !== f.b.value) { out.textContent = 'The two new passphrases differ.'; return; }
     if (f.a.value.length < 8) { out.textContent = 'Use at least 8 characters.'; return; }
     const encrypt = f.dataset.sec === 'encrypt';
-    if (encrypt && !confirm('Encrypt the vault now? Write the passphrase down somewhere safe first: without it the vault cannot be opened.')) return;
+    if (encrypt && !await ask({ title: 'Encrypt the vault now?', ok: 'Encrypt',
+      text: 'Write the passphrase down somewhere safe first: without it the vault cannot be opened.' })) return;
     out.textContent = encrypt ? 'Encrypting the index…' : 'Changing…';
     try {
       await post('/vault/' + f.dataset.sec, encrypt ? { passphrase: f.a.value } : { passphrase: f.old.value, new: f.a.value });
@@ -596,6 +600,8 @@ const routes = [
   [/^\/(tag|artist|character|parody|group|language|category)\/([^/]+)\/?$/, tagged],
   [/^\/videos\/?$/, videos],
   [/^\/v\/(\d+)\/?$/, (id) => video(id)],
+  [/^\/images\/?$/, imagesPage],          // images.js
+  [/^\/i\/(\d+)\/?$/, (id) => imagePage(id)],
   [/^\/queue\/?$/, queuePage],
   [/^\/random\/?$/, async () => {
     const r = await api('/galleries?sort=random&per_page=1');
@@ -655,7 +661,8 @@ document.addEventListener('click', async (e) => {
     return render();
   }
   if (el.dataset.del) {
-    if (!confirm('Delete this from your vault? The files will be removed from disk.')) return;
+    const what = { galleries: 'gallery', videos: 'video', images: 'picture' }[el.dataset.del.split('/')[0]] || 'item';
+    if (!await ask({ title: `Delete this ${what}?`, text: 'Its files are removed from disk. This cannot be undone.', ok: 'Delete', danger: true })) return;
     await api('/' + el.dataset.del, { method: 'DELETE' });
     delete readerCache[el.dataset.del.split('/')[1]];
     return el.dataset.back ? navigate(el.dataset.back) : render();
@@ -666,7 +673,8 @@ document.addEventListener('click', async (e) => {
   }
   if (el.dataset.clearFailed) {
     const n = el.dataset.clearFailed;
-    if (!confirm(`Remove all ${n} failed download${n === '1' ? '' : 's'}? Any partly downloaded files are deleted too.`)) return;
+    if (!await ask({ title: `Remove ${n} failed download${n === '1' ? '' : 's'}?`, text: 'Any partly downloaded files are deleted too.',
+      ok: 'Remove', danger: true })) return;
     await api('/queue/failed', { method: 'DELETE' });
     return render();
   }
@@ -677,8 +685,9 @@ document.addEventListener('click', async (e) => {
   if (el.dataset.shrink) {
     const on = el.dataset.shrink === 'on';
     const plays = document.createElement('video').canPlayType(HEVC);
-    if (on && !confirm((plays ? '' : 'This browser cannot play HEVC, so shrunk videos will not play here. ') +
-      'Shrink every saved video? Originals are replaced by smaller HEVC copies. This loses a little quality and cannot be undone.')) return;
+    if (on && !await ask({ title: 'Shrink every saved video?', ok: 'Shrink', danger: true,
+      text: (plays ? '' : 'This browser cannot play HEVC, so shrunk videos will not play here. ') +
+        'Originals are replaced by smaller HEVC copies. This loses a little quality and cannot be undone.' })) return;
     await post('/shrink', { on });
     return render();
   }
@@ -692,7 +701,33 @@ document.addEventListener('click', async (e) => {
     navigate(href);
   }
 });
-document.addEventListener('keydown', (e) => keyHandler && keyHandler(e));
+document.addEventListener('keydown', (e) => keyHandler && !document.querySelector('dialog.vdialog[open]') && keyHandler(e));
+
+/* ------------------------------------------------- themed dialog (instead of confirm / prompt) */
+
+// Resolves true / false (confirm), or the typed value / null when `input` is given. Esc, Cancel and a click outside
+// all cancel. `danger` makes the confirm button the red delete style.
+function ask({ title, text = '', ok = 'OK', danger = false, input = null }) {
+  return new Promise((resolve) => {
+    const d = document.createElement('dialog');
+    d.className = 'vdialog';
+    const attr = (k, v) => (v === undefined || v === null ? '' : ` ${k}="${esc(v)}"`);
+    d.innerHTML = `<form>
+      <h3>${danger ? icon('trash') : ''}${esc(title)}</h3>${text ? `<p>${esc(text)}</p>` : ''}
+      ${input ? `<input name="v" type="${esc(input.type || 'text')}"${attr('value', input.value)}${attr('min', input.min)}${attr('max', input.max)} autocomplete="off">` : ''}
+      <div class="vdialog-buttons"><button type="button" class="btn btn-secondary" data-cancel>Cancel</button>
+        <button type="submit" class="btn ${danger ? 'btn-danger' : 'btn-primary'}">${esc(ok)}</button></div></form>`;
+    document.body.append(d);
+    const field = d.querySelector('input');
+    let result = input ? null : false;
+    d.querySelector('form').addEventListener('submit', (e) => { e.preventDefault(); result = field ? field.value : true; d.close(); });
+    d.querySelector('[data-cancel]').addEventListener('click', () => d.close());
+    d.addEventListener('click', (e) => { if (e.target === d) d.close(); });     // the backdrop
+    d.addEventListener('close', () => { d.remove(); resolve(result); });
+    d.showModal();
+    if (field) { field.focus(); field.select(); } else d.querySelector('[type=submit]').focus();
+  });
+}
 /* ------------------------------------------------------- TV (tv.js) */
 
 // tv.js turns TV mode on for TV browsers (or ?tv=1 for testing): bigger text, remote navigation.
@@ -707,7 +742,7 @@ function tvFocus(isPoll, at) {
   }
   const page = document.getElementById('image-container');
   if (page) { page.tabIndex = 0; page.setAttribute('data-tv-autofocus', ''); page.focus({ preventScroll: true }); return; }
-  const first = ['.gallery .cover', '.video-card .vthumb', '#info .buttons a', '#tag-container .tag', '#add-btn', '.container a[href], .container button']
+  const first = ['.gallery .cover', '.video-card .vthumb', '.img-tile', '.img-full', '#info .buttons a', '#tag-container .tag', '#add-btn', '.container a[href], .container button']
     .map((s) => content.querySelector(s)).find(Boolean);
   if (first) { first.setAttribute('data-tv-autofocus', ''); setTimeout(() => window.TV.focusFirst(), 0); }
 }
