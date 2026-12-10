@@ -16,6 +16,7 @@ Once encrypted (see vaultcrypt.py) the layout is instead:
     data/inbox.key.json              public key for links added while locked (its private half sealed)
     data/inbox.enc                   links added while locked, sealed to that key; queued at the next unlock
     data/vault.key.dpapi             the data key again, wrapped by this Windows account (GitHub unlock only)
+    data/vault.key.device            the same off Windows, wrapped by VAULT_DEVICE_KEY_FILE (see vaultcrypt.py)
 """
 import hashlib
 import hmac
@@ -27,6 +28,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import sqlite3
 import ssl
 import subprocess
@@ -67,9 +69,14 @@ INBOX = DATA / "inbox.enc"
 # The vault keeps a second copy of its data key for that, wrapped by this Windows account (DPAPI), and only opens
 # it for a request carrying VAULT_GATE_SECRET, which NewsMap passes when it starts the vault. Without that variable
 # (started by hand, start.bat) the feature is off and only the passphrase opens the vault.
-DEVICE_KEY = DATA / "vault.key.dpapi"
+# Off Windows the copy is wrapped by a device key file kept outside the data folder instead (vaultcrypt.py), in
+# its own file name: a DPAPI copy carried over from Windows cannot be opened there and is left alone.
+DEVICE_KEY = DATA / ("vault.key.dpapi" if os.name == "nt" else "vault.key.device")
 GATE_SECRET = os.environ.get("VAULT_GATE_SECRET", "").strip()
-GATED = bool(GATE_SECRET) and vaultcrypt.dpapi_available
+GATED = bool(GATE_SECRET) and vaultcrypt.device_available()
+if GATE_SECRET and not GATED:
+    print("GitHub unlock is off: VAULT_GATE_SECRET is set but there is no device key "
+          "(VAULT_DEVICE_KEY_FILE or the systemd credential vault-device-key)", flush=True)
 # With a public name (NewsMap's VAULT_HOST) that is the only way in: a browser opening the vault directly on this PC
 # is sent there, and the short local name is not served (NewsMap starts the vault with VAULT_ALIAS empty).
 PUBLIC_URL = os.environ.get("VAULT_PUBLIC_URL", "").strip().rstrip("/")
@@ -251,7 +258,11 @@ def unlock_device():
             return True
         if not GATED or not DEVICE_KEY.exists():
             return False
-        key = vaultcrypt.dpapi_unprotect(DEVICE_KEY.read_bytes())
+        try:
+            key = vaultcrypt.device_unprotect(DEVICE_KEY.read_bytes())
+        except OSError as e:
+            print(f"GitHub unlock failed: {e}", flush=True)
+            return False
         _open_with(key)
         print("Unlocked by a GitHub sign-in", flush=True)
         return True
@@ -262,11 +273,15 @@ def enroll_device_key(key):
     if not GATED:
         return
     try:
-        if DEVICE_KEY.exists() and vaultcrypt.dpapi_unprotect(DEVICE_KEY.read_bytes()) == key:
+        if DEVICE_KEY.exists() and vaultcrypt.device_unprotect(DEVICE_KEY.read_bytes()) == key:
             return
     except OSError:
         pass
-    vaultcrypt.write_atomic(DEVICE_KEY, vaultcrypt.dpapi_protect(key))
+    try:
+        vaultcrypt.write_atomic(DEVICE_KEY, vaultcrypt.device_protect(key))
+    except OSError as e:        # the passphrase unlock itself has worked: never fail it over this
+        print(f"GitHub unlock not set up: {e}", flush=True)
+        return
     print("GitHub unlock is now set up", flush=True)
 
 
@@ -505,6 +520,12 @@ def kill_tree(proc):
         if os.name == "nt":
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
                            creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
+        else:
+            # Helpers start in their own process group (CHILD_OPTS), so this also reaches the ffmpeg yt-dlp runs.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
         proc.kill()
     except (OSError, subprocess.SubprocessError):
         pass
@@ -517,6 +538,19 @@ def lock_and_restart():
     for p in list(_procs):
         kill_tree(p)
     os._exit(LOCK_EXIT)
+
+
+def stop_cleanly(signum, frame):
+    """SIGTERM (systemctl stop/restart): save the index and stop the helpers as Lock does, then exit 0. Without this
+    Python would die at once and lose up to the last two seconds of changes to an unlocked vault."""
+    print("Stopping (SIGTERM)", flush=True)
+    try:
+        save_db()
+    except Exception as e:
+        print(f"Could not save the index: {e}", flush=True)
+    for p in list(_procs):
+        kill_tree(p)
+    os._exit(0)
 
 
 # ------------------------------------------------------------------- file store
@@ -885,6 +919,9 @@ def enqueue_video(url):
 
 
 _procs = set()   # running yt-dlp processes, stopped on Lock
+# How helpers are started: no console window on Windows; their own process group elsewhere, so kill_tree can stop
+# everything a helper starts (yt-dlp runs ffmpeg) with one killpg.
+CHILD_OPTS = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
 BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
 MEDIA_EXT = (".mp4", ".webm", ".mkv", ".mov", ".m4v")
 
@@ -897,9 +934,8 @@ def run_ytdlp(vid, d, target, extra=()):
            "--merge-output-format", "mp4", "-o", str(d / "video.%(ext)s"), *extra, "--", target]
     if shutil.which("node"):
         cmd[3:3] = ["--js-runtimes", "node"]
-    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            encoding="utf-8", errors="replace", creationflags=flags)
+                            encoding="utf-8", errors="replace", **CHILD_OPTS)
     _procs.add(proc)
     tail, last = [], 0
     try:
@@ -1045,7 +1081,8 @@ def video_worker():
 SHRINK_RATE = 0.7              # measured on a 1080p clip: about a third smaller, VMAF 90 against the original
 SHRINK_MIN_SAVING = 0.15
 SHRINK_QUIET_SECONDS = 600      # a video played this recently is left alone for now
-_QUIET = (subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS) if os.name == "nt" else 0
+_QUIET = ({"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS} if os.name == "nt"
+          else CHILD_OPTS)
 _shrink_wake = threading.Event()
 _shrink_now = {}                # the video being worked on: id, title, progress
 _shrink_later = {}              # video id -> when to try again
@@ -1070,7 +1107,12 @@ def have_ffmpeg():
 def _tool(cmd, on_line=None):
     """Run ffmpeg or ffprobe (stopped on Lock, like yt-dlp). Returns (exit code, output)."""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
-                            encoding="utf-8", errors="replace", creationflags=_QUIET)
+                            encoding="utf-8", errors="replace", **_QUIET)
+    if os.name != "nt":         # the BELOW_NORMAL_PRIORITY_CLASS of Linux
+        try:
+            os.setpriority(os.PRIO_PROCESS, proc.pid, 10)
+        except OSError:
+            pass
     _procs.add(proc)
     _shrink_proc[0] = proc
     out = []
@@ -2094,6 +2136,8 @@ def main():
     if srv is None:
         sys.exit(f"Port {PORT} is in use - is the vault already running?")
     srv.daemon_threads = True
+    if os.name != "nt":
+        signal.signal(signal.SIGTERM, stop_cleanly)
     print(f"DoujinVault running at http://{HOST}:{PORT}/   (data: {DATA}, {state['mode']})")
     if ALIAS:
         try:

@@ -26,6 +26,7 @@ data/                  YOUR ARCHIVE - created on first run; back this folder up
 ## Requirements
 
 - Windows with Python 3.11 or newer
+  (Linux server with systemd: see [deploy/linux/README.md](deploy/linux/README.md))
 - `python -m pip install cryptography`
 - For videos: `python -m pip install -U "yt-dlp[default]"` and [ffmpeg](https://ffmpeg.org/) on your `PATH`
 - Firefox 115 or newer (or a browser built on it)
