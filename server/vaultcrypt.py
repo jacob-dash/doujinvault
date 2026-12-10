@@ -269,3 +269,61 @@ def dpapi_protect(data):
 
 def dpapi_unprotect(data):
     return _dpapi(data, DPAPI_ENTROPY, False)
+
+
+# ---- the same feature off Windows: there is no DPAPI, so the copy of the data key is wrapped (AES-256-GCM) by a
+# separate 32-byte device key that lives outside the data folder: VAULT_DEVICE_KEY_FILE, or the systemd credential
+# "vault-device-key" (LoadCredential= / LoadCredentialEncrypted=, read from $CREDENTIALS_DIRECTORY). As with DPAPI,
+# a copied data folder alone still needs the passphrase. No device key file: GitHub unlock stays off.
+DEVICE_MAGIC = b"DVDK1"
+
+
+def device_key_file():
+    p = os.environ.get("VAULT_DEVICE_KEY_FILE", "").strip()
+    if not p and os.environ.get("CREDENTIALS_DIRECTORY"):
+        p = os.path.join(os.environ["CREDENTIALS_DIRECTORY"], "vault-device-key")
+    return Path(p) if p and os.path.isfile(p) else None
+
+
+def _device_key():
+    path = device_key_file()
+    if path is None:
+        raise OSError("no device key file")
+    raw = path.read_bytes().strip()
+    if len(raw) == 64:          # written as hex (openssl rand -hex 32)
+        try:
+            raw = bytes.fromhex(raw.decode("ascii"))
+        except (UnicodeDecodeError, ValueError):
+            pass
+    if len(raw) != 32:
+        raise OSError("device key file must hold 32 bytes (or 64 hex characters)")
+    return raw
+
+
+def device_available():
+    if os.name == "nt":
+        return True
+    try:
+        _device_key()
+        return True
+    except OSError:
+        return False
+
+
+def device_protect(data):
+    if os.name == "nt":
+        return dpapi_protect(data)
+    nonce = secrets.token_bytes(12)
+    return DEVICE_MAGIC + nonce + AESGCM(_device_key()).encrypt(nonce, data, DPAPI_ENTROPY)
+
+
+def device_unprotect(blob):
+    if os.name == "nt":
+        return dpapi_unprotect(blob)
+    if not blob.startswith(DEVICE_MAGIC):
+        raise OSError("not a device-wrapped key")
+    n = len(DEVICE_MAGIC)
+    try:
+        return AESGCM(_device_key()).decrypt(blob[n:n + 12], blob[n + 12:], DPAPI_ENTROPY)
+    except InvalidTag:
+        raise OSError("device key does not open this copy (a different device key?)") from None

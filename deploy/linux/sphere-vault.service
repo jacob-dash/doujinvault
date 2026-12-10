@@ -1,0 +1,70 @@
+# DoujinVault engine (vault.spherein.space, and /vault on NewsMap). Listens on 127.0.0.1:8765 only.
+#
+#   code:      /opt/sphere/vault/server, venv /opt/sphere/vault/venv
+#   data:      /var/lib/sphere/vault   (VAULT_DATA; the encrypted archive)
+#   settings:  /etc/sphere/vault.env   (mode 600, see vault.env.example)
+#   device key for GitHub unlock: /etc/sphere/vault-device.key (root, mode 600), handed in as a systemd credential
+#
+# Its own user (sphere-vault), not the shared "sphere": no other app can read the archive or the device key.
+[Unit]
+Description=DoujinVault engine
+After=network-online.target
+Wants=network-online.target
+# "Lock" ends the process (the key leaves memory with it) and it comes back locked; allow that often.
+StartLimitIntervalSec=60
+StartLimitBurst=30
+
+[Service]
+Type=simple
+User=sphere-vault
+Group=sphere-vault
+WorkingDirectory=/opt/sphere/vault
+# Defaults; the same keys in /etc/sphere/vault.env win over these.
+Environment=VAULT_DATA=/var/lib/sphere/vault VAULT_PORT=8765 VAULT_ALIAS= PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONIOENCODING=utf-8 HOME=/var/lib/sphere/vault XDG_CACHE_HOME=/var/cache/sphere-vault
+EnvironmentFile=/etc/sphere/vault.env
+# The 32-byte key that wraps the GitHub-unlock copy of the data key (vaultcrypt.py reads
+# $CREDENTIALS_DIRECTORY/vault-device-key). install.sh creates the file; it only matters once VAULT_GATE_SECRET is set.
+# For a file encrypted to this machine (TPM or host key), use instead:
+#   LoadCredentialEncrypted=vault-device-key:/etc/sphere/vault-device.key.cred
+LoadCredential=vault-device-key:/etc/sphere/vault-device.key
+ExecStart=/opt/sphere/vault/venv/bin/python /opt/sphere/vault/server/vault.py
+# 75 = locked from the page or by the idle lock: a normal end, start again at once (comes back locked).
+SuccessExitStatus=75
+RestartForceExitStatus=75
+Restart=on-failure
+RestartSec=1
+# SIGTERM saves the index and stops yt-dlp/ffmpeg, then exits 0.
+KillMode=mixed
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+# The data key is in this process's memory while unlocked: never write it to a core dump.
+LimitCORE=0
+UMask=0077
+CacheDirectory=sphere-vault
+CacheDirectoryMode=0700
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/sphere/vault
+# No MemoryDenyWriteExecute: yt-dlp runs YouTube's player script in Node, whose JIT needs it.
+
+[Install]
+WantedBy=multi-user.target
