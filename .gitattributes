@@ -1,0 +1,2 @@
+# Linux deploy files must keep LF even in a Windows checkout (bash and systemd read them as they are).
+deploy/linux/** text eol=lf
