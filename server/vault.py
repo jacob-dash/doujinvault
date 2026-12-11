@@ -524,6 +524,15 @@ def lock_and_restart():
 SAFE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,99}")
 
 
+GUEST_API = re.compile(r"/api/(?:(?:galleries|videos|images)(?:/\d{1,12})?|images/tags|tags|suggest)/?")
+
+
+def guest_may(method, path):
+    """What a guest link may do (the same list as NewsMap's routes/vault.js): read the page shell, the media and
+    the library listings. No writes, queue, stats, status or lock state."""
+    return method == "GET" and "%" not in path and (not path.startswith("/api/") or bool(GUEST_API.fullmatch(path)))
+
+
 def safe_name(name):
     """File names come from nhentai's API and yt-dlp. Only plain names like "12.webp" are ever used as one:
     no slashes or backslashes, no "..", no drive letters, nothing that could point outside the vault."""
@@ -1822,6 +1831,11 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.unquote(url.path)
         p = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
         method = "GET" if self.command == "HEAD" else self.command
+        # A guest-link holder's request (marked by NewsMap, which already checks this): only reading the library.
+        # Checked here too, on the decoded path, so an encoding NewsMap misread can't reach anything else.
+        if self.headers.get("x-vault-guest") == "1" and not guest_may(method, path):
+            self.close_connection = True    # a body, if any, is never read
+            return self.send_json({"error": "forbidden"}, 403)
         upload = method == "POST" and path.rstrip("/") == "/api/images/upload"
         body = self.body_json() if method in ("POST", "DELETE") and not upload else {}
 
