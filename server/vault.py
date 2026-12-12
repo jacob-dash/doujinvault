@@ -41,6 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import vaultcrypt
+from sphere_kit import build_info
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("VAULT_PORT", "8765"))
@@ -1812,9 +1813,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return self.send_json({"error": "forbidden"}, 403)
         # Liveness for the status page (Nova's monitor): says only that the vault is running. Locked or not, what it
-        # holds and everything else stay out of it, and it does not count as use.
+        # holds and everything else stay out of it, and it does not count as use. "build" is the code's git commit.
         if self.command in ("GET", "HEAD") and self.path == "/healthz":
-            return self.send_json({"ok": True})
+            return self.send_json({"ok": True, "build": build_info(ROOT.parent)})
         # NewsMap and the addon mark their requests; anything else is a browser here on the PC.
         direct =not self.headers.get("X-DoujinVault") and not (self.headers.get("Origin") or "").startswith("moz-extension://")
         if PUBLIC_URL and direct:
