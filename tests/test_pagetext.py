@@ -101,6 +101,43 @@ class BubbleBox(unittest.TestCase):
         self.assertIsNone(pagetext.bubble_box(im, [275, 185, 310, 415]))
 
 
+class VerticalColumns(unittest.TestCase):
+    """The model often boxes only the first (rightmost) column of vertical text; the box must take in the rest."""
+
+    def page(self, left=None):
+        im = Image.new("L", (600, 600), 255)
+        d = ImageDraw.Draw(im)
+        d.rectangle((60, 40, 560, 560), outline=0, width=4)        # a panel; its text sits on the white inside
+        for x in (420, 380, 340):                                  # three columns, read right to left
+            for y in range(100, 400 if x != 340 else 220, 30):     # the last one short
+                d.rectangle((x, y, x + 24, y + 3), fill=0)
+                d.rectangle((x + 10, y, x + 13, y + 24), fill=0)
+        if left == "border":
+            d.line((300, 40, 300, 560), fill=0, width=4)           # the panel's edge just past the text
+        return im
+
+    def fit(self, im, px):
+        w, h = im.size
+        return [v * (w if i % 2 == 0 else h) for i, v in enumerate(pagetext.fit_boxes(
+            im, [{"box": [px[0] / w, px[1] / h, px[2] / w, px[3] / h]}])[0]["box"])]
+
+    def test_box_on_the_first_column_takes_in_the_others(self):
+        x0, y0, x1, y1 = self.fit(self.page(), [416, 96, 448, 404])
+        self.assertTrue(330 <= x0 <= 342 and x1 <= 452 and y0 >= 90 and y1 <= 410, (x0, y0, x1, y1))
+
+    def test_stops_at_the_panel_edge(self):
+        x0 = self.fit(self.page("border"), [416, 96, 448, 404])[0]
+        self.assertTrue(306 <= x0 <= 342, x0)
+
+    def test_does_not_take_in_art(self):
+        im = self.page()
+        d = ImageDraw.Draw(im)
+        for i in range(-200, 320, 8):                              # hatched art up to the last column
+            d.line((max(64, i), 60, min(320, i + 200), 556), fill=0, width=3)
+        x0 = self.fit(im, [416, 96, 448, 404])[0]
+        self.assertTrue(310 <= x0 <= 342, x0)
+
+
 class FindFiles(unittest.TestCase):
     def test_picks_named_model_and_matching_projector(self):
         import os
