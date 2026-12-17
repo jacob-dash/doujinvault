@@ -190,6 +190,31 @@ html.reading body { height: 100vh; height: 100dvh; min-height: 0; }
 html.reading #content { flex: 1 1 0; min-height: 0; padding-bottom: 0; display: flex; flex-direction: column; }
 #image-container { flex: 1 1 0; min-height: 0; display: flex; align-items: center; justify-content: center; cursor: pointer; user-select: none; }
 #image-container img { display: block; width: auto; height: auto; max-width: 100%; max-height: 100%; object-fit: contain; }
+#image-container { position: relative; }
+.reader-tools { justify-self: end; display: flex; }
+.tl-btn { position: relative; display: flex; align-items: center; justify-content: center; width: 40px; height: 40px; border: 0; background: none; color: var(--text-muted); cursor: pointer; transition: background-color .12s; }
+.tl-btn:hover { background: var(--bg-elevated); color: var(--bright); }
+.tl-btn.on { color: var(--bright); }
+.tl-btn .ic { width: 20px; height: 20px; stroke-width: 1.9; }
+.tl-dot { position: absolute; top: 9px; right: 8px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: tl-pulse 1s ease-in-out infinite alternate; }
+@keyframes tl-pulse { from { opacity: .35; } to { opacity: 1; } }
+/* translation layer: exactly over the drawn picture (placed from script); boxes are fractions of the page */
+.tl-layer { position: absolute; pointer-events: none; }
+.tl-box { position: absolute; pointer-events: auto; cursor: help; border-radius: 4px; outline: 1px dashed transparent; transition: outline-color .1s, background-color .1s; }
+.tl-layer:hover .tl-box { outline-color: rgba(237, 37, 83, .35); }
+.tl-box:hover, .tl-box.pinned { outline: 2px solid var(--accent); background: rgba(237, 37, 83, .08); z-index: 2; }
+.tl-text { display: none; }
+.tl-pop { display: none; position: absolute; top: calc(100% + 6px); left: 50%; transform: translateX(-50%); width: max-content; max-width: min(320px, 80vw); padding: 7px 10px; border-radius: 5px; background: var(--bg-raised); color: var(--bright); box-shadow: 0 6px 18px var(--shadow); text-align: left; font-size: 15px; line-height: 1.35; white-space: pre-wrap; cursor: auto; z-index: 3; }
+.tl-pop p { margin: 0; }
+.tl-pop small { display: block; margin-top: 5px; color: var(--text-secondary); font-size: 12px; }
+.tl-box.up .tl-pop { top: auto; bottom: calc(100% + 6px); }
+.tl-box.left .tl-pop { left: auto; right: 0; transform: none; }
+.tl-box.right .tl-pop { left: 0; transform: none; }
+.tl-box:hover .tl-pop, .tl-box.pinned .tl-pop { display: block; }
+/* "shown": every translation drawn over its bubble; hovering still shows the original */
+.tl-layer.show-all .tl-box { background: rgba(255, 255, 255, .96); outline: 1px solid rgba(0, 0, 0, .25); }
+.tl-layer.show-all .tl-text { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; padding: 2px; overflow: hidden; color: #111; text-align: center; line-height: 1.12; font-weight: 600; overflow-wrap: anywhere; }
+.tl-layer.show-all .tl-box:hover .tl-text { visibility: hidden; }
 
 /* ---- tag index ---- */
 #tag-container { padding: 10px 12px; text-align: left; }
