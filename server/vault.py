@@ -1285,7 +1285,12 @@ def gallery_language(gid):
 
 
 def text_want(gid, n):
-    """The reader shows page n: read it and the next few first."""
+    """The reader shows page n: read it and the next few first (again, if their boxes were fitted the old way)."""
+    for r in q("SELECT number FROM page_text WHERE gallery_id=? AND number BETWEEN ? AND ? AND state='done'",
+               (gid, n, n + TEXT_AHEAD)):
+        found = store.open("text", gid, f"{r['number']}.json")
+        if not found or json.loads(b"".join(found[1](0, found[0]))).get("fit") != pagetext.FIT_VERSION:
+            x("DELETE FROM page_text WHERE gallery_id=? AND number=?", (gid, r["number"]))
     rows = q("SELECT p.number FROM pages p WHERE p.gallery_id=? AND p.number BETWEEN ? AND ? AND NOT EXISTS("
              "SELECT 1 FROM page_text pt WHERE pt.gallery_id=p.gallery_id AND pt.number=p.number) ORDER BY p.number",
              (gid, n, n + TEXT_AHEAD))

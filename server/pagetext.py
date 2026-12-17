@@ -24,6 +24,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+FIT_VERSION = 2         # how boxes are fitted; pages saved with an older one are read again when shown
 MAX_SIDE = 1280         # the long side a page is shrunk to before the model sees it (~2000 image tokens)
 IDLE_STOP_SECONDS = float(os.environ.get("VAULT_OCR_IDLE_SECONDS", "180"))
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -115,7 +116,7 @@ def parse_translation(reply, n):
 
 # ------------------------------------------------------------------ boxes
 
-def snap_box(gray, box):
+def snap_box(gray, box, cell=None):
     """Fit a model's box (pixels) to the text's ink: model boxes are often loose, short or a little off. Looks around the
     box for pixels that differ from the area's main colour (a bubble's white, a caption's fill). A busy area (art,
     screentone) gives a fit far bigger than the box; then the model's box is kept. Same idea as Screen Translate's."""
@@ -123,13 +124,16 @@ def snap_box(gray, box):
     # The fit may tighten freely but grow only this far past the model's box: art lines crossing a bubble's edge
     # would otherwise lead it out of the bubble, one pass at a time.
     bw, bh = box[2] - box[0], box[3] - box[1]
-    limit = (max(0, box[0] - 0.3 * bw), max(0, box[1] - 0.3 * bh),
-             min(gray.width, box[2] + 0.3 * bw), min(gray.height, box[3] + 0.3 * bh))
+    # With the character size known, about one character: enough for text the model cut off.
+    gx, gy = (min(0.3 * bw, cell), min(0.3 * bh, cell)) if cell else (0.3 * bw, 0.3 * bh)
+    limit = (max(0, box[0] - gx), max(0, box[1] - gy), min(gray.width, box[2] + gx), min(gray.height, box[3] + gy))
     current = list(box)
     stuck = [False] * 4         # the ink ran on past the limit on that side (left, top, right, bottom)
     for _ in range(8):
         x0, y0, x1, y1 = current
-        grow_x, grow_y = max(4, (x1 - x0) * 0.2), max(4, (y1 - y0) * 0.2)
+        # About half a character past the fit (cell: one character, else the box's short side); a tall
+        # column's long side would reach across to a panel edge.
+        grow_x = grow_y = max(4, 0.6 * (cell or min(x1 - x0, y1 - y0)))
         area = (max(int(limit[0]), int(x0 - grow_x)), max(int(limit[1]), int(y0 - grow_y)),
                 min(int(limit[2]), int(x1 + grow_x) + 1), min(int(limit[3]), int(y1 + grow_y) + 1))
         if area[2] - area[0] < 4 or area[3] - area[1] < 4:
@@ -214,13 +218,64 @@ def bubble_box(gray, box):
     return found
 
 
+def grow_columns(gray, box):
+    """A tall box (vertical writing) grown sideways over the text's other columns. The model often boxes only the
+    first column; the rest follow to its left (and sometimes its right). Text columns stand apart: each is no wider
+    than a column, with blank gaps on both sides. Art and screentone never leave a blank gap down the whole box, and
+    a panel edge is a line running far longer than any character, so growth stops at either."""
+    from PIL import Image
+    x0, y0, x1, y1 = (int(v) for v in box)
+    bw, bh = x1 - x0, y1 - y0
+    if bw < 6 or bh < 1.5 * bw:
+        return list(box)
+    lo, hi = max(0, x0 - 8 * bw), min(gray.width, x1 + 8 * bw)
+    dark = gray.crop((lo, y0, hi, y1)).point(lambda v: 255 if v < 110 else 0)
+    empty = [v <= 1 for v in dark.resize((dark.width, 1), Image.BOX).getdata()]   # a stray pixel at most
+    px, n = dark.load(), len(empty)
+
+    def has_line(a, b):
+        for x in range(a, b):
+            run = 0
+            for y in range(dark.height):
+                run = run + 1 if px[x, y] else 0
+                if run > 3 * bw:
+                    return True
+        return False
+
+    def walk(i, step):
+        """The outer edge (a crop index) of the last text column found walking out from i, or None."""
+        edge, k = None, 0
+        while 0 <= i < n and not empty[i] and k < bw:        # out of the boxed text to the gap past it
+            i, k = i + step, k + 1
+        for _ in range(10):
+            gap = 0
+            while 0 <= i < n and empty[i]:
+                i, gap = i + step, gap + 1
+            if not 0 <= i < n or gap == 0 or gap > bw:        # no gap, or one wider than a column: the text ended
+                break
+            start = i
+            while 0 <= i < n and not empty[i]:
+                i += step
+            if not 0 <= i < n or abs(i - start) > 1.5 * bw:  # runs on: art, not a column
+                break
+            if has_line(min(start, i - step), max(start, i - step) + 1):
+                break
+            edge = i - step
+        return edge
+
+    left = walk(x0 - lo + bw // 4, -1)
+    right = walk(x1 - lo - bw // 4 - 1, 1)
+    return [lo + left if left is not None else x0, y0, lo + right + 1 if right is not None else x1, y1]
+
+
 def fit_boxes(image, blocks):
     gray = image.convert("L")
     w, h = gray.size
     for b in blocks:
         x0, y0, x1, y1 = b["box"]
         model = [round(x0 * w), round(y0 * h), round(x1 * w), round(y1 * h)]
-        px = bubble_box(gray, model) or snap_box(gray, model)
+        px = bubble_box(gray, model) or snap_box(gray, grow_columns(gray, model),
+                                                 cell=min(model[2] - model[0], model[3] - model[1]))
         b["box"] = [round(px[0] / w, 4), round(px[1] / h, 4), round(px[2] / w, 4), round(px[3] / h, 4)]
     return blocks
 
@@ -256,7 +311,7 @@ def read_page(image, url, hint="", max_side=MAX_SIDE):
     source, english = parse_translation(_chat(url, [{"type": "text", "text": prompt}], 2048), len(blocks))
     for b, t in zip(blocks, english):
         b["translation"] = t
-    return {"source": source or hint, "blocks": fit_boxes(full, blocks)}
+    return {"source": source or hint, "fit": FIT_VERSION, "blocks": fit_boxes(full, blocks)}
 
 
 # ------------------------------------------------------------------ the local server
