@@ -93,19 +93,21 @@ cycles through three modes: **on hover** (dashed boxes mark the text; hover or t
 the original), **shown** (every translation drawn over its bubble) and **off**. Any other gallery can be turned on
 with the same button.
 
-Everything happens on your PC: a vision model ([Qwen3-VL](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF) in
-[llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server`) finds and reads the text on a page, then
-translates the page's lines together so each one is read in context. No page or text leaves the machine, and the
+Everything happens on your PC: a comic text detector
+([comic-text-detector](https://github.com/dmMaze/comic-text-detector), run with onnxruntime on the processor) finds
+the text blocks on a page, a vision model ([Qwen3-VL](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF) in
+[llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server`) reads each one, then translates the page's
+blocks together so each one is read in context. No page or text leaves the machine, and the
 results are stored like pages (encrypted in an encrypted vault).
 
-- **Set up**: `powershell -ExecutionPolicy Bypass -File get-ocr-model.ps1` downloads llama.cpp and the model into
-  `ocr/` (about 3.6 GB). `-Size 8B` gets the larger model (about 6.4 GB): better reading and English, needs more
+- **Set up**: `powershell -ExecutionPolicy Bypass -File get-ocr-model.ps1` downloads llama.cpp, the model and the
+  detector into `ocr/` (about 3.7 GB) and installs `onnxruntime` and `numpy` for Python. `-Size 8B` gets the larger model (about 6.4 GB): better reading and English, needs more
   graphics memory. `-Cpu` gets the build for PCs without an NVIDIA card (slow).
 - **As you read**: the page you open and the next four are done first, a few seconds each on a graphics card.
 - **Everything else**: turn on **Translate pages** on the Add page to work through every foreign-language page while
   the vault is unlocked.
-- The model is started when a page needs reading and stopped three minutes after the last one, so it uses no
-  memory the rest of the time.
+- The model and the detector are loaded when a page needs reading and let go three minutes after the last one, so
+  they use no memory the rest of the time.
 
 ## Shrinking videos
 

@@ -1325,7 +1325,7 @@ def _read_one(gid, n):
     Image, _ = _pil()
     image = Image.open(io.BytesIO(b"".join(read(0, size))))
     image.load()
-    return pagetext.read_page(image, llm.ensure(), gallery_language(gid))
+    return pagetext.read_page(image, llm.ensure(), llm.find_text, gallery_language(gid))
 
 
 def text_worker():

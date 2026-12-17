@@ -15,8 +15,9 @@ unlock flow) are in the owner's private notes (SPHERE.md).
 - Trying a change: only on a throwaway vault, with its own data folder, a spare port and no short-name alias:
   `VAULT_DATA=<empty temp folder> VAULT_PORT=<spare port> VAULT_ALIAS= "$LOCALAPPDATA/Programs/Python/Python313/python.exe" server/vault.py`
   Stop it afterwards (kill the process tree) and delete the temp folder.
-- Page translation (`server/pagetext.py`) needs `ocr/` (llama-server and a Qwen3-VL model, `get-ocr-model.ps1`;
-  never committed). The vault starts llama-server itself on a free loopback port and stops it when idle; to try
+- Page translation (`server/pagetext.py`) needs `ocr/` (llama-server, a Qwen3-VL model and the comic text detector,
+  `get-ocr-model.ps1`; never committed) and onnxruntime + numpy. The detector finds the text; the vision model only
+  reads crops and translates (asked for positions, it made them up). The vault starts llama-server itself on a free loopback port and stops it when idle; to try
   the model alone, start it by hand on a spare port and point `VAULT_OCR_URL` at it.
 
 ## Deploy and roll back (pointers only)
