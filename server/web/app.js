@@ -22,6 +22,7 @@ const ICONS = {
   first: '<path d="M12 5.5L5.5 12l6.5 6.5M18.5 5.5L12 12l6.5 6.5"/>',
   lock: '<path d="M7 11V8a5 5 0 0 1 10 0v3M5.5 11h13v9.5h-13zM12 15v2"/>',
   last: '<path d="M12 5.5l6.5 6.5-6.5 6.5M5.5 5.5L12 12l-6.5 6.5"/>',
+  translate: '<path d="M4 5.5h9M8.5 3.5v2M11 5.5c-.8 3.8-3.3 6.6-6.5 8M6.5 8.5c1.2 2.2 3 3.8 5 4.8M12.5 20.5l4-10 4 10M14 17h5"/>',
 };
 const icon = (name, filled) => `<svg class="ic${filled ? ' fill' : ''}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
 
@@ -359,6 +360,86 @@ async function gallery(id) {
 
 const readerCache = {};
 
+/* Translation over the page: boxes where the local model found text; hovering (or tapping) one shows its
+   translation, "shown" draws every translation over its bubble. Pages are read on this PC by the vault. */
+const TL_LABEL = { hover: 'Translation on hover', all: 'Translation shown', off: 'Translation off' };
+let tlMode = TL_LABEL[localStorage.getItem('vault.tl')] ? localStorage.getItem('vault.tl') : 'hover';
+const tlManual = new Set();     // galleries not tagged as foreign that were turned on by hand
+const tlCache = {};             // "gallery/page" -> finished result
+const tlOn = (g) => tlMode !== 'off' && (g.foreign || tlManual.has(String(g.id)));
+
+function tlButton(g) {
+  const on = tlOn(g);
+  return `<button class="tl-btn${on ? ' on' : ''}" data-tl title="${on ? TL_LABEL[tlMode] : TL_LABEL.off} (T)" aria-label="Translation">${icon('translate')}<i class="tl-dot" hidden></i></button>`;
+}
+
+function tlCycle(g) {
+  if (!tlOn(g)) { tlManual.add(String(g.id)); tlMode = 'hover'; }
+  else tlMode = tlMode === 'hover' ? 'all' : 'off';
+  localStorage.setItem('vault.tl', tlMode);
+}
+
+// Keeps the layer exactly over the picture as it is drawn (object-fit: contain, centred in the container).
+function tlPlace(img, layer) {
+  Object.assign(layer.style, { left: img.offsetLeft + 'px', top: img.offsetTop + 'px', width: img.offsetWidth + 'px', height: img.offsetHeight + 'px' });
+  layer.querySelectorAll('.tl-text').forEach(tlFit);
+}
+
+function tlFit(el) {
+  let size = Math.max(9, Math.min(20, el.clientHeight / 2.2, el.clientWidth / 3));
+  el.style.fontSize = size + 'px';
+  el.style.overflowWrap = 'normal';    // shrink the text before breaking a word in two
+  const over = () => el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1;
+  while (size > 8 && over()) {
+    size -= 0.5;
+    el.style.fontSize = size + 'px';
+  }
+  if (over()) el.style.overflowWrap = 'anywhere';
+}
+
+function tlDraw(layer, r, aspect) {
+  const pct = (v) => (Math.max(0, Math.min(1, Number(v) || 0)) * 100).toFixed(2) + '%';
+  layer.classList.toggle('show-all', tlMode === 'all');
+  layer.innerHTML = (r.blocks || []).filter((b) => Array.isArray(b.box) && b.translation).map((b) => {
+    let [x0, y0, x1, y1] = b.box.map(Number);
+    // Shown over the page, a tall narrow box (vertical writing) is widened around its middle so English fits.
+    const minW = (y1 - y0) * 0.5 / (aspect || 0.7);
+    if (tlMode === 'all' && x1 - x0 < minW) {
+      const mid = (x0 + x1) / 2;
+      x0 = Math.max(0, mid - minW / 2);
+      x1 = Math.min(1, x0 + minW);
+    }
+    const side = `${y0 > 0.55 ? ' up' : ''}${x0 > 0.55 ? ' left' : x1 < 0.45 ? ' right' : ''}`;
+    return `<div class="tl-box${side}" tabindex="-1" style="left:${pct(x0)};top:${pct(y0)};width:${pct(x1 - x0)};height:${pct(y1 - y0)}">
+      <div class="tl-text">${esc(b.translation)}</div>
+      <div class="tl-pop"><p>${esc(b.translation)}</p>${b.original ? `<small>${esc(b.original)}</small>` : ''}</div></div>`;
+  }).join('');
+  layer.querySelectorAll('.tl-text').forEach(tlFit);
+}
+
+async function tlLoad(g, n, layer) {
+  const key = `${g.id}/${n}`;
+  const dot = content.querySelector('.tl-dot');
+  const aspect = g.pages[n - 1] && g.pages[n - 1].w && g.pages[n - 1].h ? g.pages[n - 1].w / g.pages[n - 1].h : 0.7;
+  if (tlCache[key]) return tlDraw(layer, tlCache[key], aspect);
+  let r = await post(`/galleries/${g.id}/text/${n}`).catch(() => null);
+  for (;;) {
+    if (!layer.isConnected) return;
+    const busy = r && (r.state === 'queued' || r.state === 'working');
+    if (dot) { dot.hidden = !busy; dot.title = busy ? 'Reading this page' : ''; }
+    if (!busy) break;
+    await new Promise((ok) => setTimeout(ok, 1500));
+    r = await api(`/galleries/${g.id}/text/${n}`).catch(() => null);
+  }
+  if (r && r.state === 'done') {
+    tlCache[key] = r;
+    tlDraw(layer, r, aspect);
+  } else if (r && r.state === 'unavailable') {
+    const b = content.querySelector('.tl-btn');
+    if (b) b.title = 'Translation needs the local model: run get-ocr-model.ps1 in the vault folder';
+  }
+}
+
 async function reader(id, n) {
   const g = readerCache[id] || await api('/galleries/' + id);
   if (g.status === 'complete') readerCache[id] = g;
@@ -376,6 +457,7 @@ async function reader(id, n) {
         <button class="page-number" data-jump title="Jump to page"><span class="current">${n}</span><span class="of">of</span><span class="num-pages">${total}</span></button>
         ${step('next', n + 1, 'Next page', n < total)}${step('last', total, 'Last page', n < total)}
       </div>
+      <div class="reader-tools">${tlButton(g)}</div>
     </section>`;
   const go = (p) => navigate(p < 1 ? `/g/${id}/` : p > total ? `/g/${id}/` : href(p));
   keyHandler = (e) => {
@@ -383,12 +465,30 @@ async function reader(id, n) {
     if (TV_ON && e.target.closest && e.target.closest('nav, .reader-bar')) return;
     if (e.key === 'ArrowRight' || e.key === 'd') { e.preventDefault(); go(n + 1); }
     else if (e.key === 'ArrowLeft' || e.key === 'a') { e.preventDefault(); go(n - 1); }
+    else if (e.key === 't') { e.preventDefault(); tlCycle(g); render(); }
   };
   for (const next of g.pages.slice(n, n + 2)) new Image().src = BASE + next.src;  // preload
   return {
-    html: `${bar}<section id="image-container"><img src="${esc(page.src)}" width="${page.w || ''}" height="${page.h || ''}" alt="Page ${n}"></section>`,
+    html: `${bar}<section id="image-container"><img src="${esc(page.src)}" width="${page.w || ''}" height="${page.h || ''}" alt="Page ${n}"><div class="tl-layer" id="tl-layer"></div></section>`,
     after() {
-      document.getElementById('image-container').addEventListener('click', (e) => {
+      const box = document.getElementById('image-container');
+      const img = box.querySelector('img');
+      const layer = document.getElementById('tl-layer');
+      const place = () => tlPlace(img, layer);
+      img.addEventListener('load', place);
+      new ResizeObserver(place).observe(box);
+      place();
+      if (tlOn(g)) tlLoad(g, n, layer);
+      content.querySelector('[data-tl]').addEventListener('click', () => { tlCycle(g); render(); });
+      layer.addEventListener('click', (e) => {
+        const hit = e.target.closest('.tl-box');
+        if (!hit) return;
+        e.stopPropagation();        // a tap on a bubble shows its translation instead of turning the page
+        const was = hit.classList.contains('pinned');
+        layer.querySelectorAll('.pinned').forEach((el) => el.classList.remove('pinned'));
+        hit.classList.toggle('pinned', !was);
+      });
+      box.addEventListener('click', (e) => {
         if (e.detail === 0) return go(n + 1);   // Enter on a remote / keyboard: next page
         const r = e.currentTarget.getBoundingClientRect();
         go((e.clientX - r.left) < r.width * 0.35 ? n - 1 : n + 1);
@@ -503,6 +603,7 @@ async function queuePage() {
       <div class="container add-box"><div class="queue-head"><h2>Downloads</h2>${failed ? `<button class="btn btn-secondary btn-thin" data-clear-failed="${failed}">${icon('trash')}Remove failed (${failed})</button>` : ''}</div>
         ${rows.length ? `<table class="queue">${rows.join('')}</table>` : '<p style="margin:6px 0 0">Nothing in progress.</p>'}
       </div>
+      ${translateBox(data.translate)}
       ${shrinkBox(data.shrink)}
       ${vs.mode === 'plain' ? '' : securityBox(vs)}`,
     pending: true,   // keep this page live
@@ -540,6 +641,18 @@ function shrinkBox(s) {
       <p>Re-encodes saved videos as HEVC, about a third smaller, one at a time while the vault is unlocked. Each original is replaced
       once its smaller copy has been checked. <b>This loses a little quality and cannot be undone.</b>${s.ffmpeg ? '' : ' Needs ffmpeg.'}</p>
       ${sum ? `<p>${sum}</p>` : ''}${s.on ? now : ''}</div>`;
+}
+
+// Translate pages: the vault reads foreign-language pages with a local model; the reader shows the result.
+function translateBox(t) {
+  if (!t || !t.total) return '';
+  const now = t.on && t.now ? ` Reading #${Number(t.now.gallery) || ''} page ${Number(t.now.page) || ''}.` : '';
+  return `<div class="container add-box"><div class="queue-head"><h2>Translate pages: ${t.on ? 'on' : 'off'}</h2>
+      ${t.available ? `<button class="btn btn-secondary btn-thin" data-translate="${t.on ? 'off' : 'on'}">${t.on ? 'Turn off' : 'Turn on'}</button>` : ''}</div>
+      <p>Reads the text on pages in other languages and translates it with a model on this PC, so the reader can show
+      translations over the bubbles. Pages you open are always done first; this goes through the rest while the vault is
+      unlocked, using the graphics card.${t.available ? '' : ' Needs the local model: run get-ocr-model.ps1 in the vault folder.'}</p>
+      <p>${t.done} of ${t.total} pages done.${t.paused ? ' The model could not start; trying again in a few minutes.' : now}</p></div>`;
 }
 
 let securityMsg = '';
@@ -680,6 +793,10 @@ document.addEventListener('click', async (e) => {
   }
   if (el.dataset.save) {
     await post('/save', { input: el.dataset.save });
+    return render();
+  }
+  if (el.dataset.translate) {
+    await post('/translate', { on: el.dataset.translate === 'on' });
     return render();
   }
   if (el.dataset.shrink) {

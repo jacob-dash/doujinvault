@@ -7,6 +7,7 @@ Everything is stored under ../data (override with the VAULT_DATA env var):
     data/galleries/<id>/<files>      pages, page thumbnails, cover
     data/videos/<id>/video.*         video, thumbnail, yt-dlp info json
     data/images/<id>/o.<ext>, t.webp an uploaded picture and its thumbnail (the Images page)
+    data/text/<id>/<page>.json       a gallery page's text and its translation (see pagetext.py)
 
 Once encrypted (see vaultcrypt.py) the layout is instead:
 
@@ -40,6 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pagetext
 import vaultcrypt
 from sphere_kit import build_info
 
@@ -58,6 +60,9 @@ DATA = Path(os.environ.get("VAULT_DATA", ROOT.parent / "data")).resolve()
 GALLERIES = DATA / "galleries"
 VIDEOS = DATA / "videos"
 IMAGES = DATA / "images"
+TEXTS = DATA / "text"
+# The local model that reads and translates pages: llama.cpp's llama-server and a Qwen3-VL model (get-ocr-model.ps1 fetches them).
+OCR_DIR = Path(os.environ.get("VAULT_OCR_DIR", ROOT.parent / "ocr")).resolve()
 DB_FILE = DATA / "vault.db"
 KEY_FILE = DATA / "vault.key.json"
 DB_ENC = DATA / "vault.db.enc"
@@ -153,6 +158,8 @@ CREATE TABLE IF NOT EXISTS images(
   saved_at INTEGER, favorite INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS image_tags(image_id INTEGER, tag TEXT, PRIMARY KEY(image_id, tag));
 CREATE INDEX IF NOT EXISTS it_tag ON image_tags(tag);
+CREATE TABLE IF NOT EXISTS page_text(
+  gallery_id INTEGER, number INTEGER, state TEXT, blocks INTEGER DEFAULT 0, PRIMARY KEY(gallery_id, number));
 """
 
 
@@ -410,7 +417,8 @@ def drain_inbox():
 def migrate_files():
     """Encrypt files still in the old plain folders, one at a time, removing each plain copy once its
     encrypted copy is safely on disk. Safe to interrupt: it carries on at the next unlock."""
-    work = [(kind, d) for kind, root in (("galleries", GALLERIES), ("videos", VIDEOS), ("images", IMAGES)) if root.is_dir()
+    work = [(kind, d) for kind, root in (("galleries", GALLERIES), ("videos", VIDEOS), ("images", IMAGES), ("text", TEXTS))
+            if root.is_dir()
             for d in root.iterdir() if d.is_dir() and d.name.isdigit()]
     if not work:
         return
@@ -438,7 +446,7 @@ def migrate_files():
             d.rmdir()
         except OSError:
             pass
-    for root in (GALLERIES, VIDEOS, IMAGES):
+    for root in (GALLERIES, VIDEOS, IMAGES, TEXTS):
         try:
             root.rmdir()
         except OSError:
@@ -517,6 +525,7 @@ def lock_and_restart():
     save_db()
     for p in list(_procs):
         kill_tree(p)
+    llm.stop_now()
     os._exit(LOCK_EXIT)
 
 
@@ -1250,6 +1259,144 @@ def shrink_view():
     return out
 
 
+# ----------------------------------------------------------- page text (translation)
+# Pages of galleries in another language are read and translated by a local model (pagetext.py), never online.
+# The reader asks for the page it shows and the next few (those go first); with "translate" on, every other
+# foreign-language page is done in the background while the vault is unlocked. Results are stored like pages
+# (kind "text", encrypted in an encrypted vault); the index only records which pages are done.
+
+TEXT_AHEAD = 4                  # pages after the one being read that are queued with it
+NOT_FOREIGN = ("english", "translated", "rewrite", "speechless", "text cleaned")
+FOREIGN = ("EXISTS(SELECT 1 FROM gallery_tags gt JOIN tags t ON t.id=gt.tag_id WHERE gt.gallery_id=g.id "
+           f"AND t.type='language' AND lower(t.name) NOT IN ({','.join('?' * len(NOT_FOREIGN))}))")
+llm = pagetext.LlamaServer(OCR_DIR)
+_text_wake = threading.Event()
+_text_lock = threading.Lock()
+_text_wanted = []               # (gallery, page) the reader asked for, most recent first
+_text_now = {}                  # the page being read: gallery, page
+_text_pause = [0.0]             # after the model failed to start: no new try before this time
+
+
+def gallery_language(gid):
+    r = q1(f"SELECT t.name FROM gallery_tags gt JOIN tags t ON t.id=gt.tag_id WHERE gt.gallery_id=? "
+           f"AND t.type='language' AND lower(t.name) NOT IN ({','.join('?' * len(NOT_FOREIGN))})",
+           (gid, *NOT_FOREIGN))
+    return r["name"].title() if r else ""
+
+
+def text_want(gid, n):
+    """The reader shows page n: read it and the next few first."""
+    rows = q("SELECT p.number FROM pages p WHERE p.gallery_id=? AND p.number BETWEEN ? AND ? AND NOT EXISTS("
+             "SELECT 1 FROM page_text pt WHERE pt.gallery_id=p.gallery_id AND pt.number=p.number) ORDER BY p.number",
+             (gid, n, n + TEXT_AHEAD))
+    with _text_lock:
+        new = [(gid, r["number"]) for r in rows]
+        _text_wanted[:] = new + [w for w in _text_wanted if w not in new]
+        del _text_wanted[200:]
+    _text_wake.set()
+
+
+def _next_text_job():
+    with _text_lock:
+        while _text_wanted:
+            gid, n = _text_wanted.pop(0)
+            if not q1("SELECT 1 FROM page_text WHERE gallery_id=? AND number=?", (gid, n)):
+                return gid, n
+    if setting("translate") != "on":
+        return None
+    r = q1(f"""SELECT p.gallery_id, p.number FROM pages p JOIN galleries g ON g.id=p.gallery_id
+               WHERE g.status='complete' AND {FOREIGN} AND NOT EXISTS(SELECT 1 FROM page_text pt
+                 WHERE pt.gallery_id=p.gallery_id AND pt.number=p.number)
+               ORDER BY g.saved_at DESC, p.gallery_id, p.number LIMIT 1""", NOT_FOREIGN)
+    return (r["gallery_id"], r["number"]) if r else None
+
+
+def _read_one(gid, n):
+    row = q1("SELECT file FROM pages WHERE gallery_id=? AND number=?", (gid, n))
+    found = row and row["file"] and store.open("galleries", gid, row["file"])
+    if not found:
+        return None
+    size, read = found
+    Image, _ = _pil()
+    image = Image.open(io.BytesIO(b"".join(read(0, size))))
+    image.load()
+    return pagetext.read_page(image, llm.ensure(), gallery_language(gid))
+
+
+def text_worker():
+    while True:
+        _text_wake.wait(30)
+        _text_wake.clear()
+        while state["mode"] != "locked" and time.time() >= _text_pause[0] and llm.available():
+            job = _next_text_job()
+            if not job:
+                break
+            gid, n = job
+            _text_now.update(gallery=gid, page=n)
+            try:
+                result = _read_one(gid, n)
+                if result is None:
+                    record = ("failed:no page file", 0)
+                else:
+                    store.write("text", gid, f"{n}.json", json.dumps(result, ensure_ascii=False).encode())
+                    record = ("done", len(result["blocks"]))
+            except (urllib.error.URLError, ConnectionError, TimeoutError, RuntimeError) as e:
+                # The model itself is unavailable (not started, out of memory): try again later, mark nothing.
+                print(f"Page text: {type(e).__name__}: {e}", flush=True)
+                _text_pause[0] = time.time() + 300
+                with _text_lock:
+                    _text_wanted.insert(0, job)
+                break
+            except Exception as e:      # this page: a broken picture or a reply that made no sense
+                print(f"Page text failed for {gid}/{n}: {type(e).__name__}: {e}", flush=True)
+                record = ("failed:" + type(e).__name__, 0)
+            finally:
+                _text_now.clear()
+            if q1("SELECT 1 FROM galleries WHERE id=?", (gid,)):
+                x("INSERT OR REPLACE INTO page_text(gallery_id, number, state, blocks) VALUES(?, ?, ?, ?)",
+                  (gid, n, *record))
+            else:
+                store.remove("text", gid)       # deleted meanwhile
+        llm.stop_if_idle()
+
+
+def page_text(gid, n):
+    """What the reader shows over page n: its text blocks once read, else where it stands."""
+    r = q1("SELECT state FROM page_text WHERE gallery_id=? AND number=?", (gid, n))
+    if r and r["state"] == "done":
+        found = store.open("text", gid, f"{n}.json")
+        if found:
+            return {"state": "done", **json.loads(b"".join(found[1](0, found[0])))}
+    if r:
+        return {"state": "failed"}
+    if _text_now.get("gallery") == gid and _text_now.get("page") == n:
+        return {"state": "working"}
+    with _text_lock:
+        queued = (gid, n) in _text_wanted
+    if not llm.available():
+        return {"state": "unavailable"}
+    return {"state": "queued" if queued else "none", "paused": time.time() < _text_pause[0]}
+
+
+def set_translate(on):
+    set_setting("translate", "on" if on else "off")
+    if on:
+        x("DELETE FROM page_text WHERE state LIKE 'failed:%'")      # another go at the ones that broke
+        _text_pause[0] = 0
+        _text_wake.set()
+
+
+def translate_view():
+    r = q1(f"""SELECT COUNT(*) total, SUM(EXISTS(SELECT 1 FROM page_text pt WHERE pt.gallery_id=p.gallery_id
+                 AND pt.number=p.number)) done
+               FROM pages p JOIN galleries g ON g.id=p.gallery_id WHERE g.status='complete' AND {FOREIGN}""",
+           NOT_FOREIGN)
+    now = dict(_text_now)
+    return {"on": setting("translate") == "on", "available": llm.available(), "model": llm.describe(),
+            "total": r["total"] or 0, "done": r["done"] or 0, "now": now or None,
+            "paused": time.time() < _text_pause[0]}
+
+
 def save_input(text):
     """Accepts nhentai links / bare gallery IDs / video URLs, whitespace separated."""
     out = []
@@ -1541,6 +1688,7 @@ def gallery_detail(gid):
     if not r:
         return None
     out = gallery_item(r)
+    out["foreign"] = bool(gallery_language(gid))      # pages in another language: the reader offers translation
     out["tags"] = q(
         """SELECT t.type, t.name, t.slug,
              (SELECT COUNT(*) FROM gallery_tags g2 WHERE g2.tag_id=t.id) AS count
@@ -1643,7 +1791,7 @@ def queue_view():
     return {"galleries": [gallery_item(r) for r in
                           q("SELECT * FROM galleries WHERE status!='complete' ORDER BY saved_at")],
             "videos": [video_item(r) for r in q("SELECT * FROM videos WHERE status!='complete' ORDER BY saved_at")],
-            "shrink": shrink_view()}
+            "shrink": shrink_view(), "translate": translate_view()}
 
 
 def remove_failed():
@@ -1654,12 +1802,14 @@ def remove_failed():
         for gid in gids:
             _db.execute("DELETE FROM pages WHERE gallery_id=?", (gid,))
             _db.execute("DELETE FROM gallery_tags WHERE gallery_id=?", (gid,))
+            _db.execute("DELETE FROM page_text WHERE gallery_id=?", (gid,))
             _db.execute("DELETE FROM galleries WHERE id=? AND status='error'", (gid,))
         for vid in vids:
             _db.execute("DELETE FROM videos WHERE id=? AND status='error'", (vid,))
         _db.commit()
     for gid in gids:
         store.remove("galleries", gid)
+        store.remove("text", gid)
     for vid in vids:
         store.remove("videos", vid)
     return {"galleries": len(gids), "videos": len(vids)}
@@ -1897,6 +2047,8 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET":
             if parts == ["galleries"]:
                 return self.send_json(list_galleries(p))
+            if head == "galleries" and len(parts) == 4 and parts[1].isdigit() and parts[2] == "text" and parts[3].isdigit():
+                return self.send_json(page_text(int(parts[1]), int(parts[3])))
             if head == "galleries" and len(parts) == 2 and parts[1].isdigit():
                 g = gallery_detail(int(parts[1]))
                 return self.send_json(g or {"error": "not found"}, 200 if g else 404)
@@ -1935,6 +2087,14 @@ class Handler(BaseHTTPRequestHandler):
             if head == "images" and len(parts) == 2 and parts[1].isdigit():
                 r = image_edit(int(parts[1]), body)
                 return self.send_json(r or {"error": "not found"}, 200 if r else 404)
+            if head == "galleries" and len(parts) == 4 and parts[1].isdigit() and parts[2] == "text" and parts[3].isdigit():
+                text_want(int(parts[1]), int(parts[3]))
+                return self.send_json(page_text(int(parts[1]), int(parts[3])))
+            if parts == ["translate"]:
+                if self.headers.get("x-vault-guest") == "1":
+                    return self.send_json({"error": "forbidden"}, 403)
+                set_translate(body.get("on") is True)
+                return self.send_json(translate_view())
             if parts == ["shrink"]:
                 if self.headers.get("x-vault-guest") == "1":
                     return self.send_json({"error": "forbidden"}, 403)
@@ -1955,6 +2115,8 @@ class Handler(BaseHTTPRequestHandler):
                 if head == "galleries":
                     x("DELETE FROM pages WHERE gallery_id=?", (rid,))
                     x("DELETE FROM gallery_tags WHERE gallery_id=?", (rid,))
+                    x("DELETE FROM page_text WHERE gallery_id=?", (rid,))
+                    store.remove("text", rid)
                 x(f"DELETE FROM {head} WHERE id=?", (rid,))
                 store.remove(head, rid)
                 return self.send_json({"deleted": True})
@@ -2074,6 +2236,7 @@ def start_engine():
     threading.Thread(target=gallery_worker, daemon=True).start()
     threading.Thread(target=video_worker, daemon=True).start()
     threading.Thread(target=shrink_worker, daemon=True).start()
+    threading.Thread(target=text_worker, daemon=True).start()
     if state["mode"] == "unlocked":
         threading.Thread(target=db_saver, daemon=True).start()
         threading.Thread(target=migrate_files, daemon=True).start()

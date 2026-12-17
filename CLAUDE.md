@@ -8,13 +8,16 @@ unlock flow) are in the owner's private notes (SPHERE.md).
 
 ## Checks
 
-- There is no automated test suite. The pre-push hook (`.githooks/pre-push`) byte-compiles every tracked `.py`
-  file with Python 3.13 (`$LOCALAPPDATA/Programs/Python/Python313/python.exe`; Python is not on PATH):
-  `sh .githooks/pre-push`. Enable once per clone: `git config privacy-guard.localhooks .githooks`.
-  `SPHERE_CHECKS=off git push` skips it.
+- Unit tests (page text parsing and box fitting, no model needed): `python -m unittest discover -s tests` with
+  Python 3.13 (`$LOCALAPPDATA/Programs/Python/Python313/python.exe`; Python is not on PATH). The pre-push hook
+  (`.githooks/pre-push`) byte-compiles every tracked `.py` file and runs them: `sh .githooks/pre-push`.
+  Enable once per clone: `git config privacy-guard.localhooks .githooks`. `SPHERE_CHECKS=off git push` skips it.
 - Trying a change: only on a throwaway vault, with its own data folder, a spare port and no short-name alias:
   `VAULT_DATA=<empty temp folder> VAULT_PORT=<spare port> VAULT_ALIAS= "$LOCALAPPDATA/Programs/Python/Python313/python.exe" server/vault.py`
   Stop it afterwards (kill the process tree) and delete the temp folder.
+- Page translation (`server/pagetext.py`) needs `ocr/` (llama-server and a Qwen3-VL model, `get-ocr-model.ps1`;
+  never committed). The vault starts llama-server itself on a free loopback port and stops it when idle; to try
+  the model alone, start it by hand on a spare port and point `VAULT_OCR_URL` at it.
 
 ## Deploy and roll back (pointers only)
 
@@ -30,6 +33,9 @@ unlock flow) are in the owner's private notes (SPHERE.md).
 - `/healthz` must never say whether the vault is locked or what it holds, and must not count as use (auto-lock).
 - Never edit `server/sphere_kit.py`: it is generated from the gateway repo's `clients/` and checked for drift.
 - Encrypted data stays encrypted at rest: no plaintext copies of the index, names or pages on disk or in logs.
+  That includes page text and translations (stored as kind `text` through `store`), and pages sent to the model go
+  as in-memory images over loopback, never as files.
+- Page translation stays on this PC: never add an online OCR or translation service, or a fallback to one.
 - The vault's index is deliberately not in PostgreSQL (it would leak sizes and times and keep old ciphertexts in the
   dumps); don't move it.
 - No personal data, machine paths, archive contents or secret locations in the repo (a privacy guard checks every

@@ -10,6 +10,8 @@ them in a fast local library: no account, no cloud, nothing leaves your machine.
 - **Images**: drop, paste or upload pictures (or a whole folder) and tag them booru-style
 - **Optional encryption at rest** (AES-256-GCM) with a passphrase lock screen and auto-lock
 - **Zip import** for galleries you already have on disk
+- **Page translation** for galleries in other languages: hover a speech bubble to read it in English, done by a
+  model on your own PC
 - **No dependencies on the server side** beyond the Python standard library and `cryptography`
 
 ## Contents
@@ -77,10 +79,33 @@ After changing anything in `extension/`, run `build-xpi.ps1` to rebuild `dist\do
 | `VAULT_VIDEO_SITES` | YouTube, xvideos | Extra sites videos may be saved from, e.g. `vimeo.com` |
 | `VAULT_IDLE_LOCK_MINUTES` | `60` | Auto-lock time for an encrypted vault, `0` turns it off |
 | `VAULT_ALIAS` | `vault` | Short address name (see below), empty turns it off |
+| `VAULT_OCR_MODEL` | first in `ocr/models` | Which translation model to use, by file name |
+| `VAULT_OCR_URL` | (none) | Use this OpenAI-compatible server with a vision model instead of starting one |
 
 Set them before starting, e.g. `set VAULT_PORT=9000` in the same window, then `start.bat`.
 
 Videos are saved as MP4 up to 1080p; change the `-S` line in `archive_video` in `server/vault.py` for a different quality.
+
+## Translating pages
+
+Galleries tagged with a language other than English get a translate button in the reader (or press **T**). It
+cycles through three modes: **on hover** (dashed boxes mark the text; hover or tap one to see its translation and
+the original), **shown** (every translation drawn over its bubble) and **off**. Any other gallery can be turned on
+with the same button.
+
+Everything happens on your PC: a vision model ([Qwen3-VL](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF) in
+[llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server`) finds and reads the text on a page, then
+translates the page's lines together so each one is read in context. No page or text leaves the machine, and the
+results are stored like pages (encrypted in an encrypted vault).
+
+- **Set up**: `powershell -ExecutionPolicy Bypass -File get-ocr-model.ps1` downloads llama.cpp and the model into
+  `ocr/` (about 3.6 GB). `-Size 8B` gets the larger model (about 6.4 GB): better reading and English, needs more
+  graphics memory. `-Cpu` gets the build for PCs without an NVIDIA card (slow).
+- **As you read**: the page you open and the next four are done first, a few seconds each on a graphics card.
+- **Everything else**: turn on **Translate pages** on the Add page to work through every foreign-language page while
+  the vault is unlocked.
+- The model is started when a page needs reading and stopped three minutes after the last one, so it uses no
+  memory the rest of the time.
 
 ## Shrinking videos
 

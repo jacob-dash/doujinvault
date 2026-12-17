@@ -3,3 +3,4 @@ tls/
 __pycache__/
 *.pyc
 *.part
+ocr/
