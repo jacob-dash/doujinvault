@@ -386,29 +386,28 @@ function tlPlace(img, layer) {
 }
 
 function tlFit(el) {
-  let size = Math.max(9, Math.min(20, el.clientHeight / 2.2, el.clientWidth / 3));
+  let size = Math.max(6, Math.min(18, el.clientHeight / 2.2, el.clientWidth / 3));
   el.style.fontSize = size + 'px';
   el.style.overflowWrap = 'normal';    // shrink the text before breaking a word in two
   const over = () => el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1;
-  while (size > 8 && over()) {
+  while (size > 6 && over()) {
     size -= 0.5;
     el.style.fontSize = size + 'px';
   }
-  if (over()) el.style.overflowWrap = 'anywhere';
+  if (!over()) return;
+  el.style.overflowWrap = 'anywhere';  // a narrow column: break words, then shrink further
+  while (size > 4 && over()) {
+    size -= 0.5;
+    el.style.fontSize = size + 'px';
+  }
 }
 
-function tlDraw(layer, r, aspect) {
+function tlDraw(layer, r) {
   const pct = (v) => (Math.max(0, Math.min(1, Number(v) || 0)) * 100).toFixed(2) + '%';
   layer.classList.toggle('show-all', tlMode === 'all');
   layer.innerHTML = (r.blocks || []).filter((b) => Array.isArray(b.box) && b.translation).map((b) => {
-    let [x0, y0, x1, y1] = b.box.map(Number);
-    // Shown over the page, a tall narrow box (vertical writing) is widened around its middle so English fits.
-    const minW = (y1 - y0) * 0.5 / (aspect || 0.7);
-    if (tlMode === 'all' && x1 - x0 < minW) {
-      const mid = (x0 + x1) / 2;
-      x0 = Math.max(0, mid - minW / 2);
-      x1 = Math.min(1, x0 + minW);
-    }
+    // The box stays exactly where the original text was; the text shrinks to fit it, never the other way.
+    const [x0, y0, x1, y1] = b.box.map(Number);
     const side = `${y0 > 0.55 ? ' up' : ''}${x0 > 0.55 ? ' left' : x1 < 0.45 ? ' right' : ''}`;
     return `<div class="tl-box${side}" tabindex="-1" style="left:${pct(x0)};top:${pct(y0)};width:${pct(x1 - x0)};height:${pct(y1 - y0)}">
       <div class="tl-text">${esc(b.translation)}</div>
@@ -420,8 +419,7 @@ function tlDraw(layer, r, aspect) {
 async function tlLoad(g, n, layer) {
   const key = `${g.id}/${n}`;
   const dot = content.querySelector('.tl-dot');
-  const aspect = g.pages[n - 1] && g.pages[n - 1].w && g.pages[n - 1].h ? g.pages[n - 1].w / g.pages[n - 1].h : 0.7;
-  if (tlCache[key]) return tlDraw(layer, tlCache[key], aspect);
+  if (tlCache[key]) return tlDraw(layer, tlCache[key]);
   let r = await post(`/galleries/${g.id}/text/${n}`).catch(() => null);
   for (;;) {
     if (!layer.isConnected) return;
@@ -433,7 +431,7 @@ async function tlLoad(g, n, layer) {
   }
   if (r && r.state === 'done') {
     tlCache[key] = r;
-    tlDraw(layer, r, aspect);
+    tlDraw(layer, r);
   } else if (r && r.state === 'unavailable') {
     const b = content.querySelector('.tl-btn');
     if (b) b.title = 'Translation needs the local model: run get-ocr-model.ps1 in the vault folder';
