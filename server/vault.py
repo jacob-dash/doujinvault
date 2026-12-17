@@ -1307,7 +1307,7 @@ def _next_text_job():
             gid, n = _text_wanted.pop(0)
             if not q1("SELECT 1 FROM page_text WHERE gallery_id=? AND number=?", (gid, n)):
                 return gid, n
-    if setting("translate") != "on":
+    if setting("translate", "on") != "on":
         return None
     r = q1(f"""SELECT p.gallery_id, p.number FROM pages p JOIN galleries g ON g.id=p.gallery_id
                WHERE g.status='complete' AND {FOREIGN} AND NOT EXISTS(SELECT 1 FROM page_text pt
@@ -1397,7 +1397,7 @@ def translate_view():
                FROM pages p JOIN galleries g ON g.id=p.gallery_id WHERE g.status='complete' AND {FOREIGN}""",
            NOT_FOREIGN)
     now = dict(_text_now)
-    return {"on": setting("translate") == "on", "available": llm.available(), "model": llm.describe(),
+    return {"on": setting("translate", "on") == "on", "available": llm.available(), "model": llm.describe(),
             "total": r["total"] or 0, "done": r["done"] or 0, "now": now or None,
             "paused": time.time() < _text_pause[0]}
 

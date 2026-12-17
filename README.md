@@ -104,8 +104,9 @@ results are stored like pages (encrypted in an encrypted vault).
   detector into `ocr/` (about 3.7 GB) and installs `onnxruntime` and `numpy` for Python. `-Size 8B` gets the larger model (about 6.4 GB): better reading and English, needs more
   graphics memory. `-Cpu` gets the build for PCs without an NVIDIA card (slow).
 - **As you read**: the page you open and the next four are done first, a few seconds each on a graphics card.
-- **Everything else**: turn on **Translate pages** on the Add page to work through every foreign-language page while
-  the vault is unlocked.
+- **Everything else**: while the vault is unlocked, every foreign-language page is worked through in the background,
+  newest galleries first, including ones saved later. Each page is read once and kept. **Translate pages** on the
+  Add page shows the progress and turns this off.
 - The model and the detector are loaded when a page needs reading and let go three minutes after the last one, so
   they use no memory the rest of the time.
 
