@@ -650,7 +650,7 @@ function translateBox(t) {
       <p>Reads the text on pages in other languages and translates it with a model on this PC, so the reader can show
       translations over the bubbles. Pages you open are always done first; this goes through the rest while the vault is
       unlocked, using the graphics card.${t.available ? '' : ' Needs the local model: run get-ocr-model.ps1 in the vault folder.'}</p>
-      <p>${t.done} of ${t.total} pages done.${t.paused ? ' The model could not start; trying again in a few minutes.' : now}</p></div>`;
+      <p>${t.done} of ${t.total} pages done.${t.paused ? ` ${esc(t.pause_reason || 'The model could not start')}; trying again in a few minutes.` : now}</p></div>`;
 }
 
 let securityMsg = '';

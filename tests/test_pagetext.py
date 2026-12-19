@@ -75,5 +75,141 @@ class FindFiles(unittest.TestCase):
                                                        "mmproj-Qwen3VL-8B-Instruct-F16.gguf"))
 
 
+class PublicModelRequest(unittest.TestCase):
+    def test_chat_identifies_the_app_to_the_public_gateway(self):
+        import io
+        from unittest import mock
+        answer = b'{"choices":[{"message":{"content":"OK"}}]}'
+        with mock.patch.object(pagetext.urllib.request, "urlopen", return_value=io.BytesIO(answer)) as call:
+            self.assertEqual(pagetext._chat("https://models.example", "test", 8), "OK")
+        request = call.call_args.args[0]
+        self.assertEqual(request.get_header("User-agent"), "DoujinVault/1.0")
+
+
+class SharedServer(unittest.TestCase):
+    """ocr/server.json points the vault at a model another local program serves (Nova's), so two copies
+    never fight over one graphics card; its key file is read again for every call (it changes per start)."""
+
+    def test_server_json_gives_the_url_and_the_key_header(self):
+        import json
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "key.txt").write_text("first\n", encoding="utf-8")
+            (root / "server.json").write_text(json.dumps(
+                {"url": "http://127.0.0.1:9/api/local-model/qwen4/", "key_file": str(root / "key.txt")}), encoding="utf-8")
+            saved = os.environ.pop("VAULT_OCR_URL", None)
+            try:
+                llm = pagetext.LlamaServer(root)
+            finally:
+                if saved is not None:
+                    os.environ["VAULT_OCR_URL"] = saved
+            self.assertEqual(llm.ensure(), "http://127.0.0.1:9/api/local-model/qwen4")
+            self.assertEqual(llm.headers(), {"X-Nova-Token": "first"})
+            (root / "key.txt").write_text("second", encoding="utf-8")
+            self.assertEqual(llm.headers(), {"X-Nova-Token": "second"})
+            self.assertEqual(llm.describe(), "external server")
+
+    def test_server_json_may_name_the_key_header_and_the_model(self):
+        # Sphere MCP serves several PCs' models: the vault names one and sends that service's key.
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "key.txt").write_text("k1", encoding="utf-8")
+            (root / "server.json").write_text(json.dumps(
+                {"url": "http://127.0.0.1:9", "key_file": str(root / "key.txt"),
+                 "key_header": "X-Sphere-Local-Key", "model": "omen/qwen3-vl-8b"}), encoding="utf-8")
+            saved = os.environ.pop("VAULT_OCR_URL", None)
+            try:
+                llm = pagetext.LlamaServer(root)
+            finally:
+                if saved is not None:
+                    os.environ["VAULT_OCR_URL"] = saved
+            self.assertEqual(llm.headers(), {"X-Sphere-Local-Key": "k1"})
+            sent = []
+
+            class Reply:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def read(self):
+                    return b'{"choices": [{"message": {"content": "NONE"}}]}'
+
+            def fake_open(req, timeout):
+                sent.append(json.loads(req.data))
+                return Reply()
+
+            with mock.patch("urllib.request.urlopen", fake_open):
+                pagetext.read_page(Image.new("RGB", (100, 100), "white"), llm.ensure(), lambda im: [[5, 5, 50, 50]],
+                                   headers=llm.headers(), model=llm.model)
+            self.assertEqual(sent[0]["model"], "omen/qwen3-vl-8b")
+
+    def test_no_server_json_means_no_extra_headers(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(pagetext.LlamaServer(d).headers(), {})
+
+    def test_read_page_sends_the_headers(self):
+        sent = []
+
+        class Reply:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'{"choices": [{"message": {"content": "NONE"}}]}'
+
+        def fake_open(req, timeout):
+            sent.append(dict(req.header_items()))
+            return Reply()
+
+        from unittest import mock
+        page = Image.new("RGB", (200, 200), "white")
+        with mock.patch("urllib.request.urlopen", fake_open):
+            pagetext.read_page(page, "http://x", lambda im: [[10, 10, 90, 90]], headers={"X-Nova-Token": "k"})
+        self.assertEqual(sent[0].get("X-nova-token"), "k")
+
+
+class Failure(unittest.TestCase):
+    """A shared OCR worker that is slow or away is not reported as a local model that could not start."""
+
+    def http(self, code, message):
+        import io
+        import json
+        import urllib.error
+        body = io.BytesIO(json.dumps({"error": {"message": message}}).encode())
+        return urllib.error.HTTPError("http://x", code, "x", {}, body)
+
+    def test_worker_timeout(self):
+        e = self.http(502, "The linked PC doujinvault-worker did not answer within 600 s.")
+        self.assertEqual(pagetext.describe_failure(e, True)[0], "worker_timeout")
+        self.assertEqual(pagetext.describe_failure(TimeoutError("timed out"), True)[0], "worker_timeout")
+
+    def test_worker_offline(self):
+        e = self.http(503, "No local model doujinvault-worker/qwen3-vl-4b")
+        self.assertEqual(pagetext.describe_failure(e, True)[0], "worker_offline")
+
+    def test_key_refused(self):
+        self.assertEqual(pagetext.describe_failure(self.http(401, "A key is required"), True)[0], "worker_refused")
+
+    def test_service_down(self):
+        import urllib.error
+        e = urllib.error.URLError(ConnectionRefusedError(10061, "refused"))
+        self.assertEqual(pagetext.describe_failure(e, True)[0], "service_unreachable")
+
+    def test_local_model(self):
+        self.assertEqual(pagetext.describe_failure(RuntimeError("stopped while starting"), False)[0], "local_start")
+
+
 if __name__ == "__main__":
     unittest.main()
