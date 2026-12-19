@@ -1275,6 +1275,7 @@ _text_lock = threading.Lock()
 _text_wanted = []               # (gallery, page) the reader asked for, most recent first
 _text_now = {}                  # the page being read: gallery, page
 _text_pause = [0.0]             # after the model failed to start: no new try before this time
+_text_pause_reason = [""]       # why, for the Add page (a slow worker PC is not a local model that failed)
 
 
 def gallery_language(gid):
@@ -1325,7 +1326,7 @@ def _read_one(gid, n):
     Image, _ = _pil()
     image = Image.open(io.BytesIO(b"".join(read(0, size))))
     image.load()
-    return pagetext.read_page(image, llm.ensure(), llm.find_text, gallery_language(gid))
+    return pagetext.read_page(image, llm.ensure(), llm.find_text, gallery_language(gid), headers=llm.headers(), model=llm.model)
 
 
 def text_worker():
@@ -1346,8 +1347,10 @@ def text_worker():
                     store.write("text", gid, f"{n}.json", json.dumps(result, ensure_ascii=False).encode())
                     record = ("done", len(result["blocks"]))
             except (urllib.error.URLError, ConnectionError, TimeoutError, RuntimeError) as e:
-                # The model itself is unavailable (not started, out of memory): try again later, mark nothing.
-                print(f"Page text: {type(e).__name__}: {e}", flush=True)
+                # The model is unavailable (the worker PC is away or slow, the local one did not start): try
+                # again later, mark nothing.
+                kind, _text_pause_reason[0] = pagetext.describe_failure(e, bool(llm.external))
+                print(f"Page text: {kind}: {type(e).__name__}: {e}", flush=True)
                 _text_pause[0] = time.time() + 300
                 with _text_lock:
                     _text_wanted.insert(0, job)
@@ -1399,7 +1402,7 @@ def translate_view():
     now = dict(_text_now)
     return {"on": setting("translate", "on") == "on", "available": llm.available(), "model": llm.describe(),
             "total": r["total"] or 0, "done": r["done"] or 0, "now": now or None,
-            "paused": time.time() < _text_pause[0]}
+            "paused": time.time() < _text_pause[0], "pause_reason": _text_pause_reason[0]}
 
 
 def save_input(text):

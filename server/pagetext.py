@@ -148,13 +148,49 @@ def parse_translation(reply, n):
 
 # ------------------------------------------------------------------ model calls
 
-def _chat(url, content, max_tokens, timeout=300):
+def _chat(url, content, max_tokens, timeout=300, headers=None, model=None):
     body = {"messages": [{"role": "user", "content": content}], "temperature": 0, "top_k": 1,
             "max_tokens": max_tokens, "repeat_penalty": 1.05, "cache_prompt": False}
+    if model:
+        body["model"] = model
     req = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions", json.dumps(body).encode(),
-                                 {"Content-Type": "application/json"})
+                                 {"Content-Type": "application/json", "User-Agent": "DoujinVault/1.0", **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)["choices"][0]["message"]["content"] or ""
+
+
+FAILURES = {
+    "worker_timeout": "The OCR worker PC did not answer in time (busy, asleep or off)",
+    "worker_offline": "The OCR worker PC is not connected",
+    "worker_refused": "The OCR service refused the vault's key",
+    "service_unreachable": "The OCR service on this PC could not be reached",
+    "worker_error": "The OCR service answered with an error",
+    "local_start": "The local model could not start",
+}
+
+
+def describe_failure(error, external):
+    """(kind, message) for a model call that failed: with an external (shared) server, a slow or absent worker PC
+    is told apart from a refused key and from the service itself being down; otherwise the local model failed."""
+    if not external:
+        return "local_start", FAILURES["local_start"]
+    if isinstance(error, urllib.error.HTTPError):
+        try:
+            detail = json.loads(error.read().decode("utf-8", "replace"))["error"]["message"]
+        except (ValueError, KeyError, TypeError, OSError, AttributeError):
+            detail = ""
+        if error.code in (401, 403):
+            kind = "worker_refused"
+        elif "did not answer" in detail or error.code in (504, 524):
+            kind = "worker_timeout"
+        elif error.code in (404, 503) or "No local model" in detail or "not linked" in detail.lower():
+            kind = "worker_offline"
+        else:
+            kind = "worker_error"
+        return kind, FAILURES[kind] + (f" ({error.code})" if kind == "worker_error" else "")
+    if isinstance(error, TimeoutError) or "timed out" in str(error):
+        return "worker_timeout", FAILURES["worker_timeout"]
+    return "service_unreachable", FAILURES["service_unreachable"]
 
 
 def _image_part(image):
@@ -163,14 +199,16 @@ def _image_part(image):
     return {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")}}
 
 
-def read_page(image, url, find_text, hint=""):
+def read_page(image, url, find_text, hint="", headers=None, model=None):
     """Read and translate one page (a PIL image). find_text(image) gives the text blocks as pixel boxes.
-    Returns {"source", "fit", "blocks"}."""
+    headers go with every model call (a shared server's key), model names one model of a server that has
+    several. Returns {"source", "fit", "blocks"}."""
     full = image.convert("RGB")
     w, h = full.size
     blocks = []
     for box in reading_order(find_text(full)):
-        text = clean_read(_chat(url, [_image_part(crop_for_reading(full, box)), {"type": "text", "text": READ_PROMPT}], 160))
+        text = clean_read(_chat(url, [_image_part(crop_for_reading(full, box)), {"type": "text", "text": READ_PROMPT}],
+                                160, headers=headers, model=model))
         if text:
             blocks.append({"box": [round(box[0] / w, 4), round(box[1] / h, 4), round(box[2] / w, 4), round(box[3] / h, 4)],
                            "original": text})
@@ -178,7 +216,8 @@ def read_page(image, url, find_text, hint=""):
         return {"source": "", "fit": FIT_VERSION, "blocks": []}
     lines = "\n".join(f"{i + 1}. {b['original']}" for i, b in enumerate(blocks))
     prompt = TRANSLATE_PROMPT.format(lang=f" (probably {hint})" if hint else "", n=len(blocks)) + lines
-    source, english = parse_translation(_chat(url, [{"type": "text", "text": prompt}], 300 + 120 * len(blocks)), len(blocks))
+    source, english = parse_translation(_chat(url, [{"type": "text", "text": prompt}], 300 + 120 * len(blocks),
+                                              headers=headers, model=model), len(blocks))
     for b, t in zip(blocks, english):
         b["translation"] = t
     return {"source": source or hint, "fit": FIT_VERSION, "blocks": blocks}
@@ -248,11 +287,23 @@ def _job_for_children():
 
 class LlamaServer:
     """llama-server, started when a page needs reading and stopped after IDLE_STOP_SECONDS without one.
-    With VAULT_OCR_URL set, that server (any OpenAI-compatible one with a vision model) is used instead."""
+    With VAULT_OCR_URL set, that server (any OpenAI-compatible one with a vision model) is used instead. So is the
+    one in <folder>/server.json, {"url": ..., "key_file": ...}: a model another program on this PC already serves
+    (Nova's), so two copies never share one graphics card. key_file holds a key sent as X-Nova-Token (or as
+    "key_header"), read again for every page because it changes whenever that program restarts. "model" names
+    one model of a server that has several (sphere MCP: "<pc>/<model>" for another PC's)."""
 
     def __init__(self, folder):
         self.folder = Path(folder)
-        self.external = os.environ.get("VAULT_OCR_URL", "").strip().rstrip("/")
+        shared = {}
+        try:
+            shared = json.loads((self.folder / "server.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            pass
+        self.key_file = str(shared.get("key_file") or "")
+        self.key_header = str(shared.get("key_header") or "X-Nova-Token")
+        self.model = str(shared.get("model") or "") or None
+        self.external = (os.environ.get("VAULT_OCR_URL", "").strip() or str(shared.get("url") or "")).strip().rstrip("/")
         self.proc = None
         self.url = None
         self.last_used = 0.0
@@ -289,6 +340,16 @@ class LlamaServer:
             arr, scale = detector_input(image)
             blk = self.detector.run(["blk"], {self.detector.get_inputs()[0].name: arr})[0]
         return detector_boxes(blk, scale, image.size)
+
+    def headers(self):
+        """Extra headers for each model call: the shared server's current key, if it has one."""
+        if not self.key_file:
+            return {}
+        try:
+            key = Path(self.key_file).read_text(encoding="utf-8-sig").strip()
+        except OSError:
+            return {}
+        return {self.key_header: key} if key else {}
 
     def describe(self):
         if self.external:
