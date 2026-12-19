@@ -492,11 +492,26 @@ def away_seconds():
     return idle if idle is not None else used
 
 
+def translation_holds_lock(on, last_done, now, idle, reading=False):
+    """The idle lock waits while background translation is getting somewhere: a page is being read now, or one was
+    finished within the idle time. With the worker PC away or nothing left to do it locks as usual."""
+    return bool(on) and (reading or (last_done > 0 and now - last_done < idle))
+
+
+def _translation_holds_lock():
+    try:
+        on = setting("translate", "on") == "on"
+    except Exception:           # the index is gone (locking): nothing to wait for
+        return False
+    return translation_holds_lock(on, _text_last_done[0], time.monotonic(), IDLE_LOCK_SECONDS, bool(_text_now))
+
+
 def idle_locker():
-    """Lock once you've been away from keyboard and mouse for IDLE_LOCK_SECONDS."""
+    """Lock once you've been away from keyboard and mouse for IDLE_LOCK_SECONDS (later while pages are being
+    translated, see translation_holds_lock)."""
     while True:
         time.sleep(max(1.0, min(30.0, IDLE_LOCK_SECONDS / 4)))
-        if state["mode"] == "unlocked" and away_seconds() >= IDLE_LOCK_SECONDS:
+        if state["mode"] == "unlocked" and away_seconds() >= IDLE_LOCK_SECONDS and not _translation_holds_lock():
             print(f"Locked after {IDLE_LOCK_SECONDS / 60:g} minutes " + ("without use" if GATED else "away from keyboard and mouse"), flush=True)
             lock_and_restart()
 
@@ -1278,6 +1293,7 @@ _text_pause = [0.0]             # after the model failed to start: no new try be
 _text_pause_reason = [""]       # why, for the Add page (a slow worker PC is not a local model that failed)
 _text_retries = pagetext.PageRetries()      # pages that keep failing are put aside, not retried forever
 _text_failure = {}              # the last failed model call (when, which page and call, status, message), in memory
+_text_last_done = [0.0]         # time.monotonic() of the last page finished (holds the idle lock off, see idle_locker)
 
 
 def gallery_language(gid):
@@ -1356,6 +1372,7 @@ def text_worker():
                     store.write("text", gid, f"{n}.json", json.dumps(result, ensure_ascii=False).encode())
                     record = ("done", len(result["blocks"]))
                     _text_retries.done(job)
+                    _text_last_done[0] = time.monotonic()
             except (urllib.error.URLError, ConnectionError, TimeoutError, RuntimeError) as e:
                 # The model call failed. The worker PC away or the local model not starting pauses the queue; a
                 # page that fails while the server answers is tried a few times, then put aside (still not done)
@@ -1425,7 +1442,8 @@ def translate_view():
     return {"on": setting("translate", "on") == "on", "available": llm.available(), "model": llm.describe(),
             "total": r["total"] or 0, "done": r["done"] or 0, "now": now or None,
             "paused": time.time() < _text_pause[0], "pause_reason": _text_pause_reason[0],
-            "deferred": _text_retries.deferred(), "last_failure": dict(_text_failure) or None}
+            "deferred": _text_retries.deferred(), "last_failure": dict(_text_failure) or None,
+            "holds_lock": IDLE_LOCK_SECONDS > 0 and _translation_holds_lock()}
 
 
 def save_input(text):
