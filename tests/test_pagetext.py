@@ -211,5 +211,68 @@ class Failure(unittest.TestCase):
         self.assertEqual(pagetext.describe_failure(RuntimeError("stopped while starting"), False)[0], "local_start")
 
 
+class PageRetries(unittest.TestCase):
+    """A page that keeps failing on a working server is tried a few times, put aside (still not done) and the
+    queue moves on; a server that is down pauses the queue without blaming the page."""
+
+    def test_page_put_aside_after_tries(self):
+        r = pagetext.PageRetries()
+        job = (900001, 14)
+        self.assertEqual(r.failed(job, "worker_error")[0], "retry")
+        self.assertEqual(r.failed(job, "worker_timeout")[0], "retry")
+        self.assertEqual(r.failed(job, "worker_error")[0], "defer")
+        self.assertTrue(r.skip(job))
+        self.assertFalse(r.skip((900001, 15)))
+
+    def test_server_down_does_not_count_against_page(self):
+        r = pagetext.PageRetries()
+        job = (1, 1)
+        for _ in range(5):
+            action, pause = r.failed(job, "worker_offline")
+            self.assertEqual(action, "wait")
+            self.assertGreaterEqual(pause, 300)
+        self.assertFalse(r.skip(job))
+        self.assertEqual(r.failed(job, "worker_error")[0], "retry")
+
+    def test_success_resets(self):
+        r = pagetext.PageRetries()
+        r.failed((1, 1), "worker_error"); r.failed((1, 1), "worker_error")
+        r.done((1, 1))
+        self.assertEqual(r.failed((1, 1), "worker_error")[0], "retry")
+
+    def test_many_pages_failing_pauses_long(self):
+        r = pagetext.PageRetries()
+        for page in (1, 2, 3):
+            for _ in range(pagetext.PAGE_TRIES):
+                action, pause = r.failed((1, page), "worker_error")
+        self.assertEqual(action, "defer")
+        self.assertGreaterEqual(pause, 1800)            # three pages in a row: the worker, not the pages
+        r.done((1, 4))
+        for _ in range(pagetext.PAGE_TRIES):
+            action, pause = r.failed((1, 5), "worker_error")
+        self.assertEqual((action, pause), ("defer", 0))
+
+    def test_later_pass(self):
+        r = pagetext.PageRetries()
+        for _ in range(pagetext.PAGE_TRIES):
+            r.failed((1, 1), "worker_error")
+        self.assertEqual(r.deferred(), 1)
+        r.new_pass()
+        self.assertFalse(r.skip((1, 1)))
+        self.assertEqual(r.deferred(), 0)
+
+    def test_failure_detail(self):
+        import io
+        import json
+        import urllib.error
+        body = io.BytesIO(json.dumps({"error": {"message": "the model on omen failed: timed out"}}).encode())
+        e = urllib.error.HTTPError("http://x", 502, "x", {}, body)
+        e.elapsed, e.call = 80.4, "translating 12 blocks"
+        self.assertEqual(pagetext.describe_failure(e, True)[0], "worker_error")
+        d = pagetext.failure_detail(e)      # the body was already read once: the message is kept
+        self.assertEqual((d["status"], d["elapsed"], d["call"]), (502, 80.4, "translating 12 blocks"))
+        self.assertEqual(d["message"], "the model on omen failed: timed out")
+
+
 if __name__ == "__main__":
     unittest.main()

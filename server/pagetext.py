@@ -155,8 +155,19 @@ def _chat(url, content, max_tokens, timeout=300, headers=None, model=None):
         body["model"] = model
     req = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json", "User-Agent": "DoujinVault/1.0", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.load(r)["choices"][0]["message"]["content"] or ""
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)["choices"][0]["message"]["content"] or ""
+    except Exception as e:
+        # for the Add page: how long the call ran, and the error message the server gave (never the request)
+        e.elapsed = round(time.monotonic() - started, 1)
+        if isinstance(e, urllib.error.HTTPError) and not hasattr(e, "detail"):
+            try:
+                e.detail = str(json.loads(e.read().decode("utf-8", "replace"))["error"]["message"])
+            except (ValueError, KeyError, TypeError, OSError, AttributeError):
+                e.detail = ""
+        raise
 
 
 FAILURES = {
@@ -175,10 +186,13 @@ def describe_failure(error, external):
     if not external:
         return "local_start", FAILURES["local_start"]
     if isinstance(error, urllib.error.HTTPError):
-        try:
-            detail = json.loads(error.read().decode("utf-8", "replace"))["error"]["message"]
-        except (ValueError, KeyError, TypeError, OSError, AttributeError):
-            detail = ""
+        detail = getattr(error, "detail", None)
+        if detail is None:
+            try:
+                detail = str(json.loads(error.read().decode("utf-8", "replace"))["error"]["message"])
+            except (ValueError, KeyError, TypeError, OSError, AttributeError):
+                detail = ""
+            error.detail = detail
         if error.code in (401, 403):
             kind = "worker_refused"
         elif "did not answer" in detail or error.code in (504, 524):
@@ -191,6 +205,66 @@ def describe_failure(error, external):
     if isinstance(error, TimeoutError) or "timed out" in str(error):
         return "worker_timeout", FAILURES["worker_timeout"]
     return "service_unreachable", FAILURES["service_unreachable"]
+
+
+def failure_detail(error):
+    """What the Add page shows of a failed call: which call, how long it ran, the status and the server's message
+    (cut short; never the request or a key)."""
+    status = getattr(error, "code", None) if isinstance(error, urllib.error.HTTPError) else None
+    message = getattr(error, "detail", None) or str(getattr(error, "reason", "") or error) or type(error).__name__
+    return {"call": getattr(error, "call", ""), "elapsed": getattr(error, "elapsed", None), "status": status,
+            "error": type(error).__name__, "message": " ".join(message.split())[:300]}
+
+
+PAGE_TRIES = 3          # a page that keeps failing on a working server is put aside after this many tries
+PAGE_FAULTS = ("worker_error", "worker_timeout")    # failures that can be the page's own (too slow, bad reply)
+RETRY_PAUSE = 60        # seconds before the same page is tried again
+DOWN_PAUSE = 300        # seconds after the server or worker was away
+STREAK_PAUSE = 1800     # seconds after several pages in a row were put aside (the worker, not the pages)
+STREAK = 3
+
+
+class PageRetries:
+    """Which page to try next after a failed one. A page that fails on a server that answers is tried PAGE_TRIES
+    times, then put aside for a later pass (it stays not done) and the queue moves on; a server that is away pauses
+    the queue without counting against the page. Kept in memory only."""
+
+    def __init__(self):
+        self._tries = {}
+        self._aside = set()
+        self._streak = 0
+
+    def failed(self, job, kind):
+        """("retry" | "defer" | "wait", seconds to pause) for a page whose model call failed with kind."""
+        if kind not in PAGE_FAULTS:
+            return "wait", DOWN_PAUSE
+        self._tries[job] = self._tries.get(job, 0) + 1
+        if self._tries[job] < PAGE_TRIES:
+            return "retry", RETRY_PAUSE
+        del self._tries[job]
+        self._aside.add(job)
+        self._streak += 1
+        return "defer", STREAK_PAUSE if self._streak >= STREAK else 0
+
+    def done(self, job):
+        self._tries.pop(job, None)
+        self._aside.discard(job)
+        self._streak = 0
+
+    def skip(self, job):
+        return job in self._aside
+
+    def deferred(self):
+        return len(self._aside)
+
+    def new_pass(self):
+        """Everything else is done: give the pages put aside another go."""
+        self._aside.clear()
+        self._tries.clear()
+
+    def reset(self):
+        self.new_pass()
+        self._streak = 0
 
 
 def _image_part(image):
@@ -206,9 +280,15 @@ def read_page(image, url, find_text, hint="", headers=None, model=None):
     full = image.convert("RGB")
     w, h = full.size
     blocks = []
-    for box in reading_order(find_text(full)):
-        text = clean_read(_chat(url, [_image_part(crop_for_reading(full, box)), {"type": "text", "text": READ_PROMPT}],
-                                160, headers=headers, model=model))
+    boxes = reading_order(find_text(full))
+    for i, box in enumerate(boxes):
+        try:
+            reply = _chat(url, [_image_part(crop_for_reading(full, box)), {"type": "text", "text": READ_PROMPT}],
+                          160, headers=headers, model=model)
+        except Exception as e:
+            e.call = f"reading block {i + 1} of {len(boxes)}"
+            raise
+        text = clean_read(reply)
         if text:
             blocks.append({"box": [round(box[0] / w, 4), round(box[1] / h, 4), round(box[2] / w, 4), round(box[3] / h, 4)],
                            "original": text})
@@ -216,8 +296,12 @@ def read_page(image, url, find_text, hint="", headers=None, model=None):
         return {"source": "", "fit": FIT_VERSION, "blocks": []}
     lines = "\n".join(f"{i + 1}. {b['original']}" for i, b in enumerate(blocks))
     prompt = TRANSLATE_PROMPT.format(lang=f" (probably {hint})" if hint else "", n=len(blocks)) + lines
-    source, english = parse_translation(_chat(url, [{"type": "text", "text": prompt}], 300 + 120 * len(blocks),
-                                              headers=headers, model=model), len(blocks))
+    try:
+        reply = _chat(url, [{"type": "text", "text": prompt}], 300 + 120 * len(blocks), headers=headers, model=model)
+    except Exception as e:
+        e.call = f"translating {len(blocks)} blocks"
+        raise
+    source, english = parse_translation(reply, len(blocks))
     for b, t in zip(blocks, english):
         b["translation"] = t
     return {"source": source or hint, "fit": FIT_VERSION, "blocks": blocks}

@@ -1276,6 +1276,8 @@ _text_wanted = []               # (gallery, page) the reader asked for, most rec
 _text_now = {}                  # the page being read: gallery, page
 _text_pause = [0.0]             # after the model failed to start: no new try before this time
 _text_pause_reason = [""]       # why, for the Add page (a slow worker PC is not a local model that failed)
+_text_retries = pagetext.PageRetries()      # pages that keep failing are put aside, not retried forever
+_text_failure = {}              # the last failed model call (when, which page and call, status, message), in memory
 
 
 def gallery_language(gid):
@@ -1310,11 +1312,18 @@ def _next_text_job():
                 return gid, n
     if setting("translate", "on") != "on":
         return None
-    r = q1(f"""SELECT p.gallery_id, p.number FROM pages p JOIN galleries g ON g.id=p.gallery_id
+    # pages put aside are skipped (at most that many rows are passed over); once only they are left, another pass
+    rows = q(f"""SELECT p.gallery_id, p.number FROM pages p JOIN galleries g ON g.id=p.gallery_id
                WHERE g.status='complete' AND {FOREIGN} AND NOT EXISTS(SELECT 1 FROM page_text pt
                  WHERE pt.gallery_id=p.gallery_id AND pt.number=p.number)
-               ORDER BY g.saved_at DESC, p.gallery_id, p.number LIMIT 1""", NOT_FOREIGN)
-    return (r["gallery_id"], r["number"]) if r else None
+               ORDER BY g.saved_at DESC, p.gallery_id, p.number LIMIT ?""",
+             (*NOT_FOREIGN, _text_retries.deferred() + 1))
+    jobs = [(r["gallery_id"], r["number"]) for r in rows]
+    job = next((j for j in jobs if not _text_retries.skip(j)), None)
+    if job is None and jobs:
+        _text_retries.new_pass()
+        job = jobs[0]
+    return job
 
 
 def _read_one(gid, n):
@@ -1346,15 +1355,27 @@ def text_worker():
                 else:
                     store.write("text", gid, f"{n}.json", json.dumps(result, ensure_ascii=False).encode())
                     record = ("done", len(result["blocks"]))
+                    _text_retries.done(job)
             except (urllib.error.URLError, ConnectionError, TimeoutError, RuntimeError) as e:
-                # The model is unavailable (the worker PC is away or slow, the local one did not start): try
-                # again later, mark nothing.
-                kind, _text_pause_reason[0] = pagetext.describe_failure(e, bool(llm.external))
-                print(f"Page text: {kind}: {type(e).__name__}: {e}", flush=True)
-                _text_pause[0] = time.time() + 300
-                with _text_lock:
-                    _text_wanted.insert(0, job)
-                break
+                # The model call failed. The worker PC away or the local model not starting pauses the queue; a
+                # page that fails while the server answers is tried a few times, then put aside (still not done)
+                # for a later pass and the queue goes on. Nothing is marked.
+                kind, reason = pagetext.describe_failure(e, bool(llm.external))
+                action, pause = _text_retries.failed(job, kind)
+                _text_failure.clear()
+                _text_failure.update(at=time.strftime("%Y-%m-%d %H:%M:%S"), gallery=gid, page=n, kind=kind,
+                                     action=action, **pagetext.failure_detail(e))
+                print(f"Page text: {kind} ({action}): {_text_failure['call']} {_text_failure['status']} after "
+                      f"{_text_failure['elapsed']} s: {_text_failure['message']}", flush=True)     # no gallery
+                if pause:
+                    _text_pause_reason[0] = reason
+                    _text_pause[0] = time.time() + pause
+                if action != "defer":
+                    with _text_lock:
+                        _text_wanted.insert(0, job)
+                if pause:
+                    break
+                continue
             except Exception as e:      # this page: a broken picture or a reply that made no sense
                 print(f"Page text failed for {gid}/{n}: {type(e).__name__}: {e}", flush=True)
                 record = ("failed:" + type(e).__name__, 0)
@@ -1390,6 +1411,7 @@ def set_translate(on):
     set_setting("translate", "on" if on else "off")
     if on:
         x("DELETE FROM page_text WHERE state LIKE 'failed:%'")      # another go at the ones that broke
+        _text_retries.reset()
         _text_pause[0] = 0
         _text_wake.set()
 
@@ -1402,7 +1424,8 @@ def translate_view():
     now = dict(_text_now)
     return {"on": setting("translate", "on") == "on", "available": llm.available(), "model": llm.describe(),
             "total": r["total"] or 0, "done": r["done"] or 0, "now": now or None,
-            "paused": time.time() < _text_pause[0], "pause_reason": _text_pause_reason[0]}
+            "paused": time.time() < _text_pause[0], "pause_reason": _text_pause_reason[0],
+            "deferred": _text_retries.deferred(), "last_failure": dict(_text_failure) or None}
 
 
 def save_input(text):

@@ -650,7 +650,14 @@ function translateBox(t) {
       <p>Reads the text on pages in other languages and translates it with a model on this PC, so the reader can show
       translations over the bubbles. Pages you open are always done first; this goes through the rest while the vault is
       unlocked, using the graphics card.${t.available ? '' : ' Needs the local model: run get-ocr-model.ps1 in the vault folder.'}</p>
-      <p>${t.done} of ${t.total} pages done.${t.paused ? ` ${esc(t.pause_reason || 'The model could not start')}; trying again in a few minutes.` : now}</p></div>`;
+      <p>${t.done} of ${t.total} pages done.${t.paused ? ` ${esc(t.pause_reason || 'The model could not start')}; trying again in a few minutes.` : now}${t.deferred ? ` ${t.deferred} page${t.deferred === 1 ? '' : 's'} that kept failing put aside for a later pass.` : ''}</p>${failNote(t.last_failure)}</div>`;
+}
+
+function failNote(f) {
+  if (!f) return '';
+  const what = [f.call, f.status ? `status ${f.status}` : f.error, f.elapsed != null ? `after ${f.elapsed} s` : ''].filter(Boolean).join(', ');
+  const done = {retry: 'trying it again', defer: 'put aside', wait: 'waiting'}[f.action] || '';
+  return `<p style="color: var(--text-muted)">Last failure ${esc(f.at)}: #${Number(f.gallery) || ''} page ${Number(f.page) || ''} (${esc(what)}): ${esc(f.message)}${done ? `; ${done}` : ''}.</p>`;
 }
 
 let securityMsg = '';
