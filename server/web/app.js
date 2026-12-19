@@ -649,7 +649,7 @@ function translateBox(t) {
       ${t.available ? `<button class="btn btn-secondary btn-thin" data-translate="${t.on ? 'off' : 'on'}">${t.on ? 'Turn off' : 'Turn on'}</button>` : ''}</div>
       <p>Reads the text on pages in other languages and translates it with a model on this PC, so the reader can show
       translations over the bubbles. Pages you open are always done first; this goes through the rest while the vault is
-      unlocked, using the graphics card.${t.available ? '' : ' Needs the local model: run get-ocr-model.ps1 in the vault folder.'}</p>
+      unlocked, using the graphics card.${t.available ? '' : ' Needs the local model: run get-ocr-model.ps1 in the vault folder.'}${t.holds_lock ? ' The idle lock waits while pages are being done.' : ''}</p>
       <p>${t.done} of ${t.total} pages done.${t.paused ? ` ${esc(t.pause_reason || 'The model could not start')}; trying again in a few minutes.` : now}${t.deferred ? ` ${t.deferred} page${t.deferred === 1 ? '' : 's'} that kept failing put aside for a later pass.` : ''}</p>${failNote(t.last_failure)}</div>`;
 }
 
