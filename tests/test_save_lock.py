@@ -3,6 +3,7 @@
 The rule under test: an unlocked vault always locks, whatever the disk does, and changes that could not be saved in
 the usual place are kept encrypted next to it or, when even that fails, reported at the next unlock.
 A save is made to fail by putting a folder where its temporary file goes, which works on every system."""
+import http.client
 import io
 import json
 import os
@@ -43,18 +44,27 @@ class Vault:
     """One engine process on a data folder of its own."""
 
     def __init__(self, data, idle_minutes=0):
-        self.data, self.port = Path(data), free_port()
-        self.proc = subprocess.Popen([sys.executable, str(SERVER / "vault.py")], env=environment(data, idle_minutes, self.port),
+        self.data = Path(data)
+        for _ in range(3):
+            if self._started(idle_minutes):
+                return
+        raise RuntimeError("the test vault did not start")
+
+    def _started(self, idle_minutes):
+        self.port = free_port()
+        self.proc = subprocess.Popen([sys.executable, str(SERVER / "vault.py")], env=environment(self.data, idle_minutes, self.port),
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         end = time.time() + SLOW
         while time.time() < end and self.proc.poll() is None:
             try:
                 self.call("GET", "/healthz")
-                return
+                return True
             except OSError:
                 time.sleep(0.1)
+            except http.client.HTTPException:   # the system gave the caller this very port: it talked to itself, and
+                break                           # the engine may have found the port taken. Again on another one.
         self.kill()
-        raise RuntimeError("the test vault did not start")
+        return False
 
     def call(self, method, path, body=None, raw=None):
         data = raw if raw is not None else json.dumps(body).encode() if body is not None else None
