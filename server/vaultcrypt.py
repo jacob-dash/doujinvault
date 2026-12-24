@@ -50,11 +50,18 @@ def _kek(passphrase, salt, n, r, p):
 
 def write_atomic(path, data):
     tmp = path.with_name(path.name + ".part")
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()        # half a file must not keep a full disk full
+        except OSError:
+            pass
+        raise
 
 
 def create_keyfile(path, passphrase):

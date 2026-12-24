@@ -13,11 +13,14 @@ Once encrypted (see vaultcrypt.py) the layout is instead:
 
     data/vault.key.json              the data key, wrapped by your passphrase
     data/vault.db.enc                the index; while unlocked it lives in memory only
+    data/vault.db.unsaved.enc        only while the index file cannot be replaced: the newest index, encrypted too
+    data/vault.unsaved.json          only when changes could not be saved at all: since when and why, nothing else
     data/store/<hmac>/<hmac>         every gallery, video and image file, AES-256-GCM
     data/inbox.key.json              public key for links added while locked (its private half sealed)
     data/inbox.enc                   links added while locked, sealed to that key; queued at the next unlock
     data/vault.key.dpapi             the data key again, wrapped by this Windows account (GitHub unlock only)
 """
+import errno
 import hashlib
 import hmac
 import html
@@ -66,6 +69,8 @@ OCR_DIR = Path(os.environ.get("VAULT_OCR_DIR", ROOT.parent / "ocr")).resolve()
 DB_FILE = DATA / "vault.db"
 KEY_FILE = DATA / "vault.key.json"
 DB_ENC = DATA / "vault.db.enc"
+DB_SPARE = DATA / "vault.db.unsaved.enc"        # see save_db
+UNSAVED_NOTE = DATA / "vault.unsaved.json"
 STORE = DATA / "store"
 INBOX_KEY = DATA / "inbox.key.json"
 INBOX = DATA / "inbox.enc"
@@ -81,10 +86,13 @@ GATED = bool(GATE_SECRET) and vaultcrypt.dpapi_available
 PUBLIC_URL = os.environ.get("VAULT_PUBLIC_URL", "").strip().rstrip("/")
 if not re.fullmatch(r"https://[a-z0-9.-]+(:\d{1,5})?", PUBLIC_URL):
     PUBLIC_URL = ""
+SPARE_AAD = b"vault.db.unsaved"
 DB_AAD = b"vault.db"        # what the index and the inbox's private key are bound to
 INBOX_AAD = b"inbox.key"
 TMP = DATA / "tmp"          # yt-dlp works here; emptied on every start
 LOCK_EXIT = 75              # exit code after "Lock": start.bat starts the vault again
+LOCK_SAVE_SECONDS = 8       # how long a lock keeps trying to save the last changes
+LOCK_HARD_SECONDS = 45      # a lock ends the process after this long, whatever is still hanging
 # An unlocked encrypted vault locks itself once you've been away this long: no keyboard or
 # mouse input anywhere on the PC (0 turns it off).
 IDLE_LOCK_SECONDS = float(os.environ.get("VAULT_IDLE_LOCK_MINUTES", "60")) * 60
@@ -170,7 +178,8 @@ def _upgrade(db):
 
 
 # "plain": not encrypted (as before). "locked": encrypted, waiting for the passphrase. "unlocked": running.
-state = {"mode": "plain", "migrate": None, "locked_since": None}
+# "locking": from the start of a lock until the process ends (the mode is "locked" then too, so nothing is served).
+state = {"mode": "plain", "migrate": None, "locked_since": None, "locking": False}
 _save_lock = threading.Lock()
 _unlock_lock = threading.Lock()
 
@@ -211,14 +220,95 @@ def _memory_db(src=None, blob=None):
 
 
 def save_db():
-    """Write the in-memory index to disk, encrypted. Cheap enough to run every few seconds."""
+    """Write the in-memory index to disk, encrypted. Cheap enough to run every few seconds.
+
+    When the index file cannot be written (held open by another program, say), the same index goes to DB_SPARE,
+    encrypted too, and _open_with takes the newer of the two. Raises only when that fails as well; the changes then
+    still count as unsaved, so db_saver keeps trying, the pages show it, and UNSAVED_NOTE tells the next unlock."""
     if state["mode"] != "unlocked":
         return
     with _save_lock:
         with _db_lock:
-            data = _db.serialize()
-            state["saved_changes"] = _db.total_changes
+            data, changes = _index_copy()
+        _write_index(data, changes)
+
+
+def _index_copy():
+    """(the index as bytes, its change count). Call with _db_lock held. Each copy gets the next number (sqlite's
+    user_version, which travels in the file), so the newer of two saved copies can be told apart."""
+    number = _db.execute("PRAGMA user_version").fetchone()[0] + 1
+    _db.execute(f"PRAGMA user_version={number}")
+    return _db.serialize(), _db.total_changes
+
+
+def _write_index(data, changes):
+    try:
         vaultcrypt.write_atomic(DB_ENC, store.cipher.seal(data, DB_AAD))
+        done = [DB_SPARE, UNSAVED_NOTE]
+    except Exception as e:
+        try:
+            vaultcrypt.write_atomic(DB_SPARE, store.cipher.seal(data, SPARE_AAD))
+            done = [UNSAVED_NOTE]
+        except Exception:
+            state["save_error"] = _why_unsaved(e)
+            _note_unsaved()
+            raise e from None
+    state.update(saved_changes=changes, saved_at=time.time(), save_error=None)
+    for path in done:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass        # the next save tries again
+    if DB_FILE.exists():        # left by an encryption that was interrupted; the encrypted index has it all now
+        try:
+            _delete_plain_db()
+        except OSError:
+            pass
+
+
+def _why_unsaved(e):
+    """The reason in words, without paths."""
+    if isinstance(e, OSError) and (e.errno == errno.ENOSPC or getattr(e, "winerror", None) in (39, 112)):
+        return "the disk is full"
+    if isinstance(e, PermissionError):
+        return "another program is using the file, or it may not be written"
+    return f"the file could not be written ({type(e).__name__})"
+
+
+def _note_unsaved():
+    """Leave word for the next unlock that changes are missing. Times and the reason only, so it is readable."""
+    try:
+        UNSAVED_NOTE.write_text(json.dumps({"since": state.get("saved_at"), "reason": state.get("save_error")}))
+    except OSError:
+        pass
+
+
+def _read_unsaved_note():
+    """The warning for changes a previous run could not save, or None."""
+    try:
+        note = json.loads(UNSAVED_NOTE.read_text())
+        since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(note["since"]))
+        reason = str(note["reason"])[:120]
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        since, reason = "the last save", "the reason was not recorded"
+    return (f"The vault closed before it could save its last changes: it could not save the index, because {reason}. "
+            f"What was added or changed after {since} is missing.")
+
+
+def warning_view():
+    """What the owner should know, or None: a save failing right now first, then what was found at unlock."""
+    found = [state.get("warning")]
+    if state["mode"] == "unlocked" and state.get("save_error"):
+        found.insert(0, f"The vault cannot save its changes: {state['save_error']}. It keeps trying. "
+                        "Locking or restarting now loses what was changed since.")
+    return " ".join(w for w in found if w) or None
+
+
+def add_warning(text):
+    state["warning"] = " ".join(w for w in (state.get("warning"), text) if w)
+    print(text, flush=True)
 
 
 def db_saver():
@@ -228,7 +318,7 @@ def db_saver():
             if _db.total_changes != state.get("saved_changes"):
                 save_db()
         except Exception as e:
-            print(f"Could not save the index: {e}")
+            print(f"Could not save the index: {type(e).__name__}")
 
 
 def _delete_plain_db():
@@ -239,8 +329,14 @@ def _delete_plain_db():
             pass
 
 
+def _refuse_while_locking():
+    if state["locking"]:
+        raise RuntimeError("The vault is locking. Try again in a moment.")
+
+
 def unlock(passphrase):
     with _unlock_lock:
+        _refuse_while_locking()
         if state["mode"] != "locked":
             return
         try:
@@ -255,6 +351,7 @@ def unlock(passphrase):
 def unlock_device():
     """GitHub unlock: open with the copy of the key this Windows account holds. False if there is none yet."""
     with _unlock_lock:
+        _refuse_while_locking()
         if state["mode"] != "locked":
             return True
         if not GATED or not DEVICE_KEY.exists():
@@ -278,11 +375,34 @@ def enroll_device_key(key):
     print("GitHub unlock is now set up", flush=True)
 
 
+def _open_spare(cipher):
+    """The index in DB_SPARE, or None. One that cannot be read now (OSError) stops the unlock instead: opening without
+    it would drop the changes only it has."""
+    try:
+        blob = DB_SPARE.read_bytes()
+    except FileNotFoundError:
+        return None
+    try:
+        return _memory_db(blob=cipher.open_blob(blob, SPARE_AAD))
+    except (vaultcrypt.InvalidTag, ValueError, sqlite3.DatabaseError):
+        add_warning("The spare copy of the index was damaged and was not used. The latest changes may be missing.")
+        return None
+
+
 def _open_with(key):
     global _db
     cipher = vaultcrypt.Cipher(key)
+    state["warning"] = None
     if DB_ENC.exists():     # a wrong key (a stale Windows copy) fails here, before anything changes
         db = _memory_db(blob=cipher.open_blob(DB_ENC.read_bytes(), DB_AAD))
+        spare = _open_spare(cipher)
+        number = lambda d: d.execute("PRAGMA user_version").fetchone()[0]
+        if spare and number(spare) > number(db):
+            db, spare = spare, db
+        if spare:
+            spare.close()
+    elif spare := _open_spare(cipher):      # the first encrypted index could only be written there
+        db = spare
     elif DB_FILE.exists():      # encryption was interrupted before the index was converted
         src = sqlite3.connect(DB_FILE)
         db = _memory_db(src=src)
@@ -290,14 +410,23 @@ def _open_with(key):
     else:
         db = _memory_db()
     _db, store.cipher = db, cipher
-    state["mode"] = "unlocked"
-    state["locked_since"] = None
-    save_db()
-    _delete_plain_db()
-    ensure_inbox_key()
+    state.update(mode="unlocked", locked_since=None, saved_at=time.time())
+    start_idle_locker()         # first: whatever fails below, an open vault locks itself again
+    if lost := _read_unsaved_note():
+        add_warning(lost)
+    try:
+        save_db()
+    except Exception as e:      # shown on the pages (warning_view); db_saver keeps trying
+        print(f"Could not save the index: {type(e).__name__}", flush=True)
+    try:
+        ensure_inbox_key()
+    except Exception as e:
+        add_warning(f"The key for links added while locked could not be saved ({type(e).__name__}).")
     start_engine()
-    drain_inbox()
-    start_idle_locker()
+    try:
+        drain_inbox()
+    except Exception as e:      # the inbox is still there for the next unlock
+        print(f"Could not queue the links added while locked: {type(e).__name__}", flush=True)
 
 
 def encrypt_vault(passphrase):
@@ -311,14 +440,19 @@ def encrypt_vault(passphrase):
         with _db_lock:
             old, _db = _db, _memory_db(src=_db)
             store.cipher = vaultcrypt.Cipher(key)
-            state["mode"] = "unlocked"
+            state.update(mode="unlocked", saved_at=time.time())
             old.close()
-        save_db()
-        _delete_plain_db()
-        ensure_inbox_key()
+        start_idle_locker()     # first, as in _open_with
         threading.Thread(target=db_saver, daemon=True).start()
+        try:
+            save_db()           # then deletes the plain index; until it works, that one stays as the only saved copy
+        except Exception as e:
+            print(f"Could not save the index: {type(e).__name__}", flush=True)
+        try:
+            ensure_inbox_key()
+        except Exception as e:
+            add_warning(f"The key for links added while locked could not be saved ({type(e).__name__}).")
         threading.Thread(target=migrate_files, daemon=True).start()
-        start_idle_locker()
 
 
 # ---- adding while locked (see vaultcrypt.seal_to): the locked vault can seal new links but never read them back.
@@ -341,11 +475,10 @@ def ensure_inbox_key():
             priv = store.cipher.open_blob(vaultcrypt.unb64(doc["private"]), INBOX_AAD)
             if vaultcrypt.inbox_public(priv) == vaultcrypt.unb64(doc["public"]):
                 return
-            state["warning"] = ("The key for links added while locked had been replaced on disk, so links added "
-                                "while the vault was locked may have been read by someone else. A new key was made.")
+            add_warning("The key for links added while locked had been replaced on disk, so links added "
+                        "while the vault was locked may have been read by someone else. A new key was made.")
         except Exception:
-            state["warning"] = "The key for links added while locked was damaged. A new key was made."
-        print(state["warning"], flush=True)
+            add_warning("The key for links added while locked was damaged. A new key was made.")
     priv, pub = vaultcrypt.new_inbox_keypair()
     doc = {"v": 1, "public": vaultcrypt.b64(pub), "private": vaultcrypt.b64(store.cipher.seal(priv, INBOX_AAD))}
     vaultcrypt.write_atomic(INBOX_KEY, json.dumps(doc, indent=1).encode())
@@ -409,6 +542,7 @@ def drain_inbox():
             except Exception:
                 continue    # damaged entry: skip it rather than lose the rest
             queued += sum(1 for r in save_input(text) if r["kind"] != "unknown")
+        save_db()       # fails: keep the inbox, its links are not on disk anywhere else yet
         INBOX.unlink(missing_ok=True)
         if lines:
             print(f"Queued {queued} link(s) added while locked", flush=True)
@@ -511,9 +645,12 @@ def idle_locker():
     translated, see translation_holds_lock)."""
     while True:
         time.sleep(max(1.0, min(30.0, IDLE_LOCK_SECONDS / 4)))
-        if state["mode"] == "unlocked" and away_seconds() >= IDLE_LOCK_SECONDS and not _translation_holds_lock():
-            print(f"Locked after {IDLE_LOCK_SECONDS / 60:g} minutes " + ("without use" if GATED else "away from keyboard and mouse"), flush=True)
-            lock_and_restart()
+        try:
+            if state["mode"] == "unlocked" and away_seconds() >= IDLE_LOCK_SECONDS and not _translation_holds_lock():
+                print(f"Locked after {IDLE_LOCK_SECONDS / 60:g} minutes " + ("without use" if GATED else "away from keyboard and mouse"), flush=True)
+                lock_and_restart()
+        except Exception as e:      # this thread must never end: without it the vault stays open for good
+            print(f"The idle check failed, trying again: {type(e).__name__}", flush=True)
 
 
 def start_idle_locker():
@@ -534,14 +671,66 @@ def kill_tree(proc):
         pass
 
 
-def lock_and_restart():
+def _stop_helpers():
+    for stop in [*(lambda p=p: kill_tree(p) for p in list(_procs)), llm.stop_now]:
+        try:
+            stop()
+        except Exception as e:
+            print(f"A helper program did not stop cleanly: {type(e).__name__}", flush=True)
+
+
+def _save_for_lock():
+    """The last save. From here on nothing can change the index: _db_lock is kept until the process ends. Downloads are
+    stopped only after the copy is taken, so they are saved as running and resume at the next unlock."""
+    _save_lock.acquire()        # a save under way must not put its older copy over this one
+    _db_lock.acquire()
+    if _db.total_changes == state.get("saved_changes"):
+        return _stop_helpers()
+    data, changes = _index_copy()
+    end = time.monotonic() + LOCK_SAVE_SECONDS
+    stopped = False
+    while True:
+        try:
+            _write_index(data, changes)
+            break
+        except Exception as e:
+            print(f"Could not save the index: {type(e).__name__}", flush=True)
+            if stopped and time.monotonic() >= end:
+                break           # noted for the next unlock (_note_unsaved)
+        if not stopped:
+            stopped = True
+            _stop_helpers()
+            shutil.rmtree(TMP, ignore_errors=True)      # unfinished downloads: emptied at every start anyway
+        time.sleep(0.5)
+    if not stopped:
+        _stop_helpers()
+
+
+def _lock_overdue(code):
+    """Something in the lock hangs (a drive that went away): leave a note if that can still be written, and go."""
+    if state.get("saved_changes") != _db.total_changes:
+        state["save_error"] = state.get("save_error") or "the disk did not answer"
+        note = threading.Thread(target=_note_unsaved, daemon=True)
+        note.start()
+        note.join(3)
+    os._exit(code)
+
+
+def lock_and_restart(code=LOCK_EXIT):
     """Lock: save, stop downloads, and end the process so the key leaves memory with it.
-    start.bat starts the vault again, which comes back locked."""
-    save_db()
-    for p in list(_procs):
-        kill_tree(p)
-    llm.stop_now()
-    os._exit(LOCK_EXIT)
+    start.bat starts the vault again, which comes back locked.
+
+    Locking wins over saving: the process always ends. An open vault nobody is watching exposes everything in it,
+    while a failed save loses at most the changes since the last good one, and the next unlock says so."""
+    try:
+        state["locking"] = True
+        state["mode"] = "locked"        # answer "locked" at once; nothing is served while the last save runs
+        overdue = threading.Timer(LOCK_HARD_SECONDS, _lock_overdue, (code,))
+        overdue.daemon = True
+        overdue.start()
+        _save_for_lock()
+    finally:
+        os._exit(code)
 
 
 # ------------------------------------------------------------------- file store
@@ -1829,7 +2018,7 @@ def status_view(p):
 
 
 def stats_view():
-    return {"mode": state["mode"], "galleries": q1("SELECT COUNT(*) c FROM galleries WHERE status='complete'")["c"],
+    return {"mode": state["mode"], "warning": warning_view(), "galleries": q1("SELECT COUNT(*) c FROM galleries WHERE status='complete'")["c"],
             "videos": q1("SELECT COUNT(*) c FROM videos WHERE status='complete'")["c"],
             "images": q1("SELECT COUNT(*) c FROM images")["c"],
             "pending": q1("SELECT (SELECT COUNT(*) FROM galleries WHERE status IN ('queued','downloading'))"
@@ -1869,7 +2058,7 @@ LOCKED = {"error": "The vault is locked", "locked": True}
 
 def vault_state():
     return {"mode": state["mode"], "migrate": state["migrate"], "idle_lock_minutes": IDLE_LOCK_SECONDS / 60,
-            "inbox": inbox_count() if state["mode"] == "locked" else 0, "warning": state.get("warning"),
+            "inbox": inbox_count() if state["mode"] == "locked" else 0, "warning": warning_view(),
             "github_unlock": GATED and DEVICE_KEY.exists(), "locked_since": state["locked_since"]}
 
 
@@ -2204,9 +2393,9 @@ class Handler(BaseHTTPRequestHandler):
             elif parts[0] == "lock":
                 if state["mode"] != "unlocked":
                     return self.send_json(vault_state())
+                threading.Timer(0.3, lock_and_restart).start()      # first: it locks even if the browser is gone
                 self.send_json({"mode": "locked", "migrate": None})
                 self.wfile.flush()
-                threading.Timer(0.3, lock_and_restart).start()
                 return
             else:
                 return self.send_json({"error": "not found"}, 404)
@@ -2316,7 +2505,8 @@ def main():
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        pass
+        if state["mode"] == "unlocked":     # stopped by hand: save the last changes, and don't come back
+            lock_and_restart(0)
 
 
 if __name__ == "__main__":
