@@ -583,7 +583,8 @@ def migrate_files():
                     dest = store.epath(kind, rid, f.name)
                 except ValueError:      # a name the vault would never serve: drop it with the plain copy
                     dest = None
-                if dest and not dest.exists():
+                # A copy that is already there (from an interrupted run) counts only if it reads back.
+                if dest and not (dest.exists() and store.cipher.is_whole(dest, store.aad(kind, rid, f.name))):
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     store.cipher.write_file(dest, vaultcrypt.file_chunks(f), store.aad(kind, rid, f.name))
             try:
@@ -821,6 +822,8 @@ class Store:
             src.unlink()
         else:
             self.legacy(kind, rid).mkdir(parents=True, exist_ok=True)
+            with open(src, "r+b") as f:
+                os.fsync(f.fileno())        # other programs wrote it: on the disk before it counts as saved
             os.replace(src, self.legacy(kind, rid, name))
 
     def open(self, kind, rid, name):
