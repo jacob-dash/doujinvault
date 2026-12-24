@@ -224,13 +224,15 @@ def save_db():
 
     When the index file cannot be written (held open by another program, say), the same index goes to DB_SPARE,
     encrypted too, and _open_with takes the newer of the two. Raises only when that fails as well; the changes then
-    still count as unsaved, so db_saver keeps trying, the pages show it, and UNSAVED_NOTE tells the next unlock."""
+    still count as unsaved, so db_saver keeps trying, the pages show it, and UNSAVED_NOTE tells the next unlock.
+    False: nothing was written, as the vault is not open (or is being locked, which saves by itself)."""
     if state["mode"] != "unlocked":
-        return
+        return False
     with _save_lock:
         with _db_lock:
             data, changes = _index_copy()
         _write_index(data, changes)
+    return True
 
 
 def _index_copy():
@@ -356,6 +358,8 @@ def unlock_device():
             return True
         if not GATED or not DEVICE_KEY.exists():
             return False
+        if not DB_ENC.exists() and not DB_SPARE.exists():
+            return False        # only an index proves this copy of the key is the right one; the passphrase proves itself
         key = vaultcrypt.dpapi_unprotect(DEVICE_KEY.read_bytes())
         _open_with(key)
         print("Unlocked by a GitHub sign-in", flush=True)
@@ -375,34 +379,44 @@ def enroll_device_key(key):
     print("GitHub unlock is now set up", flush=True)
 
 
-def _open_spare(cipher):
-    """The index in DB_SPARE, or None. One that cannot be read now (OSError) stops the unlock instead: opening without
-    it would drop the changes only it has."""
+def _open_index(cipher, path, aad):
     try:
-        blob = DB_SPARE.read_bytes()
-    except FileNotFoundError:
+        return _memory_db(blob=cipher.open_blob(path.read_bytes(), aad))
+    except (vaultcrypt.InvalidTag, ValueError, sqlite3.DatabaseError):
+        raise RuntimeError("The index is damaged or belongs to another key. Nothing was changed.") from None
+
+
+def _newer_spare(cipher, db):
+    """The index in DB_SPARE when it is newer than db, else None. db has just been opened, so the key is right and a spare
+    that does not open is damaged: it is put aside. One that cannot be read now (OSError) stops the unlock instead:
+    opening without it would drop the changes only it has."""
+    if not DB_SPARE.exists():
         return None
     try:
-        return _memory_db(blob=cipher.open_blob(blob, SPARE_AAD))
-    except (vaultcrypt.InvalidTag, ValueError, sqlite3.DatabaseError):
+        spare = _open_index(cipher, DB_SPARE, SPARE_AAD)
+    except RuntimeError:
+        os.replace(DB_SPARE, DB_SPARE.with_name(DB_SPARE.name + ".damaged"))
         add_warning("The spare copy of the index was damaged and was not used. The latest changes may be missing.")
         return None
+    number = lambda d: d.execute("PRAGMA user_version").fetchone()[0]
+    if number(spare) > number(db):
+        return spare
+    spare.close()
+    return None
 
 
 def _open_with(key):
     global _db
     cipher = vaultcrypt.Cipher(key)
     state["warning"] = None
-    if DB_ENC.exists():     # a wrong key (a stale Windows copy) fails here, before anything changes
-        db = _memory_db(blob=cipher.open_blob(DB_ENC.read_bytes(), DB_AAD))
-        spare = _open_spare(cipher)
-        number = lambda d: d.execute("PRAGMA user_version").fetchone()[0]
-        if spare and number(spare) > number(db):
-            db, spare = spare, db
-        if spare:
-            spare.close()
-    elif spare := _open_spare(cipher):      # the first encrypted index could only be written there
-        db = spare
+    # A wrong key (a stale Windows copy) fails at the first index it is tried on, before anything changes.
+    if DB_ENC.exists():
+        db = _open_index(cipher, DB_ENC, DB_AAD)
+        if spare := _newer_spare(cipher, db):
+            db.close()
+            db = spare
+    elif DB_SPARE.exists():     # the first encrypted index could only be written there
+        db = _open_index(cipher, DB_SPARE, SPARE_AAD)
     elif DB_FILE.exists():      # encryption was interrupted before the index was converted
         src = sqlite3.connect(DB_FILE)
         db = _memory_db(src=src)
@@ -542,7 +556,8 @@ def drain_inbox():
             except Exception:
                 continue    # damaged entry: skip it rather than lose the rest
             queued += sum(1 for r in save_input(text) if r["kind"] != "unknown")
-        save_db()       # fails: keep the inbox, its links are not on disk anywhere else yet
+        if not save_db():       # not saved (or it raises): keep the inbox, its links are not on disk anywhere else yet
+            return
         INBOX.unlink(missing_ok=True)
         if lines:
             print(f"Queued {queued} link(s) added while locked", flush=True)
@@ -682,10 +697,17 @@ def _stop_helpers():
 def _save_for_lock():
     """The last save. From here on nothing can change the index: _db_lock is kept until the process ends. Downloads are
     stopped only after the copy is taken, so they are saved as running and resume at the next unlock."""
+    try:
+        _last_save()
+    finally:
+        _stop_helpers()
+
+
+def _last_save():
     _save_lock.acquire()        # a save under way must not put its older copy over this one
     _db_lock.acquire()
     if _db.total_changes == state.get("saved_changes"):
-        return _stop_helpers()
+        return
     data, changes = _index_copy()
     end = time.monotonic() + LOCK_SAVE_SECONDS
     stopped = False
@@ -702,17 +724,19 @@ def _save_for_lock():
             _stop_helpers()
             shutil.rmtree(TMP, ignore_errors=True)      # unfinished downloads: emptied at every start anyway
         time.sleep(0.5)
-    if not stopped:
-        _stop_helpers()
 
 
 def _lock_overdue(code):
-    """Something in the lock hangs (a drive that went away): leave a note if that can still be written, and go."""
+    """Something in the lock hangs (a drive that went away): stop the helpers, which would outlive this process and go
+    on writing unencrypted files, leave a note if that can still be written, and go."""
+    helpers = threading.Thread(target=_stop_helpers, daemon=True)
+    helpers.start()
     if state.get("saved_changes") != _db.total_changes:
         state["save_error"] = state.get("save_error") or "the disk did not answer"
         note = threading.Thread(target=_note_unsaved, daemon=True)
         note.start()
         note.join(3)
+    helpers.join(15)
     os._exit(code)
 
 
@@ -2505,7 +2529,9 @@ def main():
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        if state["mode"] == "unlocked":     # stopped by hand: save the last changes, and don't come back
+        if state["locking"]:                # a lock is saving right now and ends the process itself
+            time.sleep(LOCK_HARD_SECONDS + 20)
+        elif state["mode"] == "unlocked":   # stopped by hand: save the last changes, and don't come back
             lock_and_restart(0)
 
 
