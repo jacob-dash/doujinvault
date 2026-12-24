@@ -40,6 +40,8 @@ unlock flow) are in the owner's private notes (SPHERE.md).
 - Locking wins over saving: nothing may stop `lock_and_restart` from ending the process or `idle_locker` from running.
   Changes that could not be saved go to `vault.db.unsaved.enc` (encrypted, newest copy wins at unlock) or, failing that,
   are reported at the next unlock (`vault.unsaved.json`: times and a reason only). A save counts only once written.
+- A file is flushed to the disk before it takes its name and before the copy it came from is deleted
+  (`vaultcrypt.write_atomic`); an encrypted copy that is already there counts only if it reads back.
 - Page translation stays on this PC: never add an online OCR or translation service, or a fallback to one.
 - The vault's index is deliberately not in PostgreSQL (it would leak sizes and times and keep old ciphertexts in the
   dumps); don't move it.

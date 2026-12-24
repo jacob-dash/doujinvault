@@ -49,10 +49,12 @@ def _kek(passphrase, salt, n, r, p):
 
 
 def write_atomic(path, data):
+    """Write pieces of bytes (or one) to path: on the disk first, only then under the real name."""
     tmp = path.with_name(path.name + ".part")
     try:
         with open(tmp, "wb") as f:
-            f.write(data)
+            for piece in ([data] if isinstance(data, (bytes, bytearray, memoryview)) else data):
+                f.write(piece)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -167,13 +169,17 @@ class Cipher:
 
     # -- files
     def write_file(self, path, chunks, aad=b""):
-        """Encrypt to path atomically (a half-written file never takes the real name)."""
-        path = Path(path)
-        tmp = path.with_name(path.name + ".part")
-        with open(tmp, "wb") as f:
-            for piece in self.encrypt_chunks(chunks, aad):
-                f.write(piece)
-        os.replace(tmp, path)
+        """Encrypt to path atomically. When this returns the file is on the disk, so its source may be deleted."""
+        write_atomic(Path(path), self.encrypt_chunks(chunks, aad))
+
+    def is_whole(self, path, aad=b""):
+        """Whether an encrypted file reads back from start to end."""
+        try:
+            for _ in self.read_file(path, aad=aad):
+                pass
+            return True
+        except (InvalidTag, ValueError, OSError):
+            return False
 
     def read_file(self, path, start=0, length=None, aad=b""):
         """Yields decrypted bytes [start, start+length) of an encrypted file."""
