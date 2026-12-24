@@ -237,7 +237,10 @@ class LocksWhenSavingFails(VaultTest):
         v.add(2)
         v.call("POST", "/api/vault/lock", {})
         self.assertEqual(v.exit_code(40), LOCKED)
-        self.assertNotIn(b"generated", (self.data / SPARE).read_bytes())
+        for f in self.data.rglob("*"):
+            if f.is_file():
+                self.assertNotIn(b"generated", f.read_bytes(), f.name)
+                self.assertNotIn(b"SQLite format", f.read_bytes(), f.name)
         self.unblock(INDEX)
         v = self.start()
         self.assertIsNone(v.unlock()["warning"], "nothing was lost")
@@ -323,6 +326,98 @@ print("probe=" + str(vault.setting("probe")), vault.vault_state()["warning"], fl
         code, out = self.child("vault.vaultcrypt.write_atomic = lambda *a: time.sleep(600)\nvault.lock_and_restart()")
         self.assertEqual(code, LOCKED, out)
         self.assertIn("could not save", self.child_unlock()[1])
+
+    def test_helpers_are_stopped_even_when_the_save_hangs(self):
+        code, out = self.child("""
+vault.vaultcrypt.write_atomic = lambda *a: time.sleep(600)
+vault.llm.stop_now = lambda: print("helpers stopped", flush=True)
+vault.lock_and_restart()
+""")
+        self.assertEqual(code, LOCKED, out)
+        self.assertIn("helpers stopped", out)
+
+    def only_the_spare(self):
+        """A vault whose one index is the spare copy."""
+        self.block(INDEX)
+        code, out = self.child("vault.lock_and_restart()")
+        self.assertEqual(code, LOCKED, out)
+        self.unblock(INDEX)
+        self.assertEqual([(self.data / n).exists() for n in (INDEX, SPARE, "vault.db")], [False, True, False])
+
+    def open_with(self, code):
+        done = subprocess.run([sys.executable, "-c", f"""
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import vault
+vault.db_init()
+try:
+    {code}
+except Exception as e:
+    print("refused", type(e).__name__)
+print("mode", vault.state["mode"], flush=True)
+""", str(SERVER)], env=environment(self.data), capture_output=True, text=True, timeout=60)
+        return done.stdout + done.stderr
+
+    def test_a_wrong_key_cannot_replace_an_index_that_is_only_in_the_spare(self):
+        self.only_the_spare()
+        spare = (self.data / SPARE).read_bytes()
+        self.assertIn("mode locked", self.open_with("vault._open_with(os.urandom(32))"))
+        self.assertEqual((self.data / SPARE).read_bytes(), spare)
+        self.assertFalse((self.data / INDEX).exists())
+        self.assertTrue(self.probe(), "the right passphrase still opens it")
+
+    def test_a_damaged_only_copy_is_left_alone(self):
+        self.only_the_spare()
+        damaged = (self.data / SPARE).read_bytes()[:-1] + b"x"
+        (self.data / SPARE).write_bytes(damaged)
+        self.assertIn("mode locked", self.open_with("vault.unlock('throwaway passphrase')"))
+        self.assertEqual((self.data / SPARE).read_bytes(), damaged)
+
+    def test_a_damaged_spare_beside_a_good_index_is_kept_and_reported(self):
+        self.child("vault.lock_and_restart()")
+        (self.data / SPARE).write_bytes(b"DVE2" + bytes(60))
+        self.assertIn("was damaged", self.child_unlock()[1])
+        self.assertEqual((self.data / (SPARE + ".damaged")).read_bytes(), b"DVE2" + bytes(60))
+        self.assertTrue(self.probe())
+
+    def test_no_index_at_all_needs_the_passphrase(self):
+        """Without an index nothing proves this Windows account's copy of the key is the right one."""
+        self.child("vault.lock_and_restart()")
+        (self.data / INDEX).unlink()
+        out = self.open_with("print('opened', vault.GATED and vault.unlock_device())")
+        self.assertIn("opened False", out)
+        self.assertIn("mode locked", out)
+
+    def test_the_inbox_is_kept_until_its_links_are_saved(self):
+        code, out = self.child("""
+assert vault.save_locked("123456")
+vault._pending_g.add(123456)        # nothing is fetched: no worker runs here anyway
+vault.state.update(mode="locked", locking=True)     # a lock began while the unlock was queueing them
+vault.drain_inbox()
+print("kept", vault.INBOX.exists(), flush=True)
+try: vault.unlock("throwaway passphrase")
+except RuntimeError as e: print(e, flush=True)
+""")
+        self.assertIn("kept True", out)
+        self.assertIn("The vault is locking", out)
+
+    def test_stopping_by_hand_during_a_lock_lets_it_finish(self):
+        code, out = self.child("""
+real = vault.vaultcrypt.write_atomic
+def slow(*a):
+    time.sleep(2)
+    real(*a)
+vault.vaultcrypt.write_atomic = slow
+def stop(self):
+    threading.Thread(target=vault.lock_and_restart, daemon=True).start()
+    time.sleep(0.5)
+    raise KeyboardInterrupt
+vault.ThreadingHTTPServer.serve_forever = stop
+vault.db_init = lambda: None
+vault.main()
+""")
+        self.assertEqual(code, LOCKED, out)
+        self.assertTrue(self.probe())
 
     def test_an_idle_check_that_breaks_once(self):
         code, out = self.child("""
