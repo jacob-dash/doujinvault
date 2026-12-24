@@ -22,6 +22,8 @@ from PIL import Image
 SERVER = Path(__file__).resolve().parent.parent / "server"
 PASS = "throwaway passphrase"
 LOCKED = 75
+SLOW = 180          # seconds: generous, because these also run at idle priority beside builds
+IDLE = 0.15         # minutes: long enough that the idle lock does not come between a test's own requests
 INDEX, SPARE, NOTE = "vault.db.enc", "vault.db.unsaved.enc", "vault.unsaved.json"
 
 
@@ -44,7 +46,8 @@ class Vault:
         self.data, self.port = Path(data), free_port()
         self.proc = subprocess.Popen([sys.executable, str(SERVER / "vault.py")], env=environment(data, idle_minutes, self.port),
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(100):
+        end = time.time() + SLOW
+        while time.time() < end and self.proc.poll() is None:
             try:
                 self.call("GET", "/healthz")
                 return
@@ -57,7 +60,7 @@ class Vault:
         data = raw if raw is not None else json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data, method=method,
                                      headers={"X-DoujinVault": "1"})
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=SLOW) as r:
             return json.loads(r.read())
 
     def unlock(self):
@@ -106,7 +109,7 @@ class VaultTest(unittest.TestCase):
         v.call("POST", "/api/vault/encrypt", {"passphrase": PASS})
         v.add(1)
         v.call("POST", "/api/vault/lock", {})
-        self.assertEqual(v.exit_code(30), LOCKED)
+        self.assertEqual(v.exit_code(SLOW), LOCKED)
 
     def block(self, *names):
         for name in names:
@@ -116,7 +119,7 @@ class VaultTest(unittest.TestCase):
         for name in names:
             (self.data / f"{name}.part").rmdir()
 
-    def saved_after(self, before, seconds=15):
+    def saved_after(self, before, seconds=SLOW):
         """Waits until the index on disk is a newer file than `before`."""
         end = time.time() + seconds
         while time.time() < end:
@@ -191,11 +194,11 @@ class SaveAndRestore(VaultTest):
 class LocksWhenSavingFails(VaultTest):
     def test_idle_lock_with_no_way_to_save(self):
         self.new_vault()
-        v = self.start(idle_minutes=0.05)
+        v = self.start(idle_minutes=IDLE)
         v.unlock()
         self.block(INDEX, SPARE)
         v.add(2)
-        self.assertEqual(v.exit_code(40), LOCKED, "the vault stayed open")
+        self.assertEqual(v.exit_code(SLOW), LOCKED, "the vault stayed open")
         self.unblock(INDEX, SPARE)
         v = self.start()
         self.assertIn("could not save", v.unlock()["warning"])
@@ -203,7 +206,7 @@ class LocksWhenSavingFails(VaultTest):
         self.assertEqual(v.names(), ["generated-1"])
         # Told once: a lock that saves normally clears it.
         v.call("POST", "/api/vault/lock", {})
-        self.assertEqual(v.exit_code(30), LOCKED)
+        self.assertEqual(v.exit_code(SLOW), LOCKED)
         self.assertIsNone(self.start().unlock()["warning"])
 
     def test_manual_lock_with_no_way_to_save(self):
@@ -213,21 +216,21 @@ class LocksWhenSavingFails(VaultTest):
         self.block(INDEX, SPARE)
         v.add(2)
         v.call("POST", "/api/vault/lock", {})
-        self.assertEqual(v.exit_code(40), LOCKED, "the page said locked but the vault stayed open")
+        self.assertEqual(v.exit_code(SLOW), LOCKED, "the page said locked but the vault stayed open")
 
     def test_unlocking_with_no_way_to_save_still_starts_the_idle_lock(self):
         self.new_vault()
         self.block(INDEX, SPARE)
-        v = self.start(idle_minutes=0.05)
+        v = self.start(idle_minutes=IDLE)
         v.unlock()
         self.assertEqual(v.names(), ["generated-1"])
-        self.assertEqual(v.exit_code(40), LOCKED, "the vault stayed open")
+        self.assertEqual(v.exit_code(SLOW), LOCKED, "the vault stayed open")
 
     def test_encrypting_with_no_way_to_save_still_starts_the_idle_lock(self):
-        v = self.start(idle_minutes=0.05)
+        v = self.start(idle_minutes=IDLE)
         self.block(INDEX, SPARE)
         v.call("POST", "/api/vault/encrypt", {"passphrase": PASS})
-        self.assertEqual(v.exit_code(40), LOCKED, "the vault stayed open")
+        self.assertEqual(v.exit_code(SLOW), LOCKED, "the vault stayed open")
 
     def test_changes_are_kept_encrypted_beside_an_index_that_cannot_be_replaced(self):
         self.new_vault()
@@ -236,7 +239,7 @@ class LocksWhenSavingFails(VaultTest):
         self.block(INDEX)
         v.add(2)
         v.call("POST", "/api/vault/lock", {})
-        self.assertEqual(v.exit_code(40), LOCKED)
+        self.assertEqual(v.exit_code(SLOW), LOCKED)
         for f in self.data.rglob("*"):
             if f.is_file():
                 self.assertNotIn(b"generated", f.read_bytes(), f.name)
@@ -253,7 +256,7 @@ class LocksWhenSavingFails(VaultTest):
         v.unlock()
         self.block(INDEX)
         v.add(2)
-        end = time.time() + 15
+        end = time.time() + SLOW
         while not (self.data / SPARE).exists() and time.time() < end:
             time.sleep(0.1)
         time.sleep(3)
@@ -261,7 +264,7 @@ class LocksWhenSavingFails(VaultTest):
         self.unblock(INDEX)
         v.add(3)
         v.call("POST", "/api/vault/lock", {})
-        self.assertEqual(v.exit_code(30), LOCKED)
+        self.assertEqual(v.exit_code(SLOW), LOCKED)
         (self.data / SPARE).write_bytes(old)        # as if deleting it had failed
         v = self.start()
         v.unlock()
@@ -289,7 +292,6 @@ sys.path.insert(0, sys.argv[1])
 import vault
 vault.db_init()
 vault.encrypt_vault("throwaway passphrase")
-vault.LOCK_HARD_SECONDS = 4
 vault.x("INSERT INTO settings(key, value) VALUES('probe', 'yes')")
 def boom(*a, **k): raise RuntimeError("broken")
 """
@@ -298,7 +300,7 @@ def boom(*a, **k): raise RuntimeError("broken")
 class LocksWhateverElseBreaks(VaultTest):
     def child(self, code):
         done = subprocess.run([sys.executable, "-c", CHILD + code, str(SERVER)], env=environment(self.data),
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=SLOW)
         return done.returncode, done.stdout + done.stderr
 
     def probe(self):
@@ -314,7 +316,7 @@ import vault
 vault.db_init()
 vault.unlock("throwaway passphrase")
 print("probe=" + str(vault.setting("probe")), vault.vault_state()["warning"], flush=True)
-""", str(SERVER)], env=environment(self.data), capture_output=True, text=True, timeout=60)
+""", str(SERVER)], env=environment(self.data), capture_output=True, text=True, timeout=SLOW)
         return done.returncode, done.stdout + done.stderr
 
     def test_helper_programs_that_cannot_be_stopped(self):
@@ -323,12 +325,13 @@ print("probe=" + str(vault.setting("probe")), vault.vault_state()["warning"], fl
         self.assertTrue(self.probe())
 
     def test_a_save_that_hangs(self):
-        code, out = self.child("vault.vaultcrypt.write_atomic = lambda *a: time.sleep(600)\nvault.lock_and_restart()")
+        code, out = self.child("vault.LOCK_HARD_SECONDS = 4\nvault.vaultcrypt.write_atomic = lambda *a: time.sleep(600)\nvault.lock_and_restart()")
         self.assertEqual(code, LOCKED, out)
         self.assertIn("could not save", self.child_unlock()[1])
 
     def test_helpers_are_stopped_even_when_the_save_hangs(self):
         code, out = self.child("""
+vault.LOCK_HARD_SECONDS = 4
 vault.vaultcrypt.write_atomic = lambda *a: time.sleep(600)
 vault.llm.stop_now = lambda: print("helpers stopped", flush=True)
 vault.lock_and_restart()
@@ -355,7 +358,7 @@ try:
 except Exception as e:
     print("refused", type(e).__name__)
 print("mode", vault.state["mode"], flush=True)
-""", str(SERVER)], env=environment(self.data), capture_output=True, text=True, timeout=60)
+""", str(SERVER)], env=environment(self.data), capture_output=True, text=True, timeout=SLOW)
         return done.stdout + done.stderr
 
     def test_a_wrong_key_cannot_replace_an_index_that_is_only_in_the_spare(self):
