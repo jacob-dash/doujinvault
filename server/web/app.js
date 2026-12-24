@@ -232,6 +232,9 @@ async function refreshBadge() {
     const b = document.getElementById('pending-badge');
     b.hidden = !s.pending;
     b.textContent = s.pending;
+    const w = document.getElementById('vault-warning');     // changes that could not be saved: on every page
+    w.hidden = !s.warning;
+    w.textContent = s.warning || '';
     document.getElementById('menu-lock').hidden = s.mode !== 'unlocked';
     if (s.mode !== vaultMode) { vaultMode = s.mode; setTitle(wantedTitle); }
   } catch (e) { /* server restarting */ }
@@ -676,7 +679,6 @@ function securityBox(vs) {
   const m = vs.migrate;
   return `<div class="container add-box security"><div class="queue-head"><h2>Encryption: on</h2>
       <button class="btn btn-secondary btn-thin" data-lock>${icon('lock')}Lock now</button></div>
-      ${vs.warning ? `<div class="notice error">${esc(vs.warning)}</div>` : ''}
       ${m ? `<p>Encrypting existing files: ${m.done.toLocaleString()} of ${m.total.toLocaleString()}
         <span class="bar"><i style="width:${m.total ? (m.done / m.total) * 100 : 0}%"></i></span></p>` : '<p>All files are encrypted.</p>'}
       <form data-sec="passphrase"><input type="password" name="old" autocomplete="current-password" placeholder="Current passphrase">

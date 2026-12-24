@@ -8,7 +8,8 @@ unlock flow) are in the owner's private notes (SPHERE.md).
 
 ## Checks
 
-- Unit tests (page text parsing and box fitting, no model needed): `python -m unittest discover -s tests` with
+- Tests (page text, the idle rule, and save/lock/crash/restore on real engines with throwaway vaults; no model
+  needed, about 2.5 minutes): `python -m unittest discover -s tests` with
   Python 3.13 (`$LOCALAPPDATA/Programs/Python/Python313/python.exe`; Python is not on PATH). The pre-push hook
   (`.githooks/pre-push`) byte-compiles every tracked `.py` file and runs them: `sh .githooks/pre-push`.
   Enable once per clone: `git config privacy-guard.localhooks .githooks`. `SPHERE_CHECKS=off git push` skips it.
@@ -36,6 +37,9 @@ unlock flow) are in the owner's private notes (SPHERE.md).
 - Encrypted data stays encrypted at rest: no plaintext copies of the index, names or pages on disk or in logs.
   That includes page text and translations (stored as kind `text` through `store`), and pages sent to the model go
   as in-memory images over loopback, never as files.
+- Locking wins over saving: nothing may stop `lock_and_restart` from ending the process or `idle_locker` from running.
+  Changes that could not be saved go to `vault.db.unsaved.enc` (encrypted, newest copy wins at unlock) or, failing that,
+  are reported at the next unlock (`vault.unsaved.json`: times and a reason only). A save counts only once written.
 - Page translation stays on this PC: never add an online OCR or translation service, or a fallback to one.
 - The vault's index is deliberately not in PostgreSQL (it would leak sizes and times and keep old ciphertexts in the
   dumps); don't move it.
