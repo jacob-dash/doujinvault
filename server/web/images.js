@@ -412,8 +412,14 @@ async function imagePage(id) {
     html,
     after() {
       const box = document.getElementById('img-full');
+      const leave = new AbortController();     // ends the listeners when another page is drawn
+      rdStop = () => leave.abort();
       // Click: fit to the window, or the picture at its own size.
       box.addEventListener('click', () => box.classList.toggle('fit'));
+      onSwipe(box, (forward) => {
+        const to = forward ? im.next : im.prev;
+        if (to && box.classList.contains('fit')) navigate(href(to));    // at its own size the picture scrolls
+      }, leave.signal);
       const f = content.querySelector('[data-iedit]');
       tagComplete(f.tags);
       f.tags.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) f.requestSubmit(); });

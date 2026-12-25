@@ -201,7 +201,7 @@ function tile(g) {
     <a href="/g/${g.id}/" class="cover" style="padding:0 0 ${ratio.toFixed(1)}% 0">
       ${g.thumb ? `<img loading="lazy" alt="" src="${esc(g.thumb)}">` : ''}
       ${g.favorite ? '<span class="fav-dot">&#9829;</span>' : ''}${state}
-      <div class="caption">${esc(g.title)}</div>
+      <div class="caption"><span class="full">${esc(g.title)}</span><span class="short">${esc(g.pretty || g.title)}</span></div>
     </a></div>`;
 }
 
@@ -212,7 +212,7 @@ function pagination(page, numPages) {
   if (page > 1) out += link(1, '&laquo;') + link(page - 1, '&lsaquo;');
   const from = Math.max(1, page - 4), to = Math.min(numPages, page + 4);
   if (from > 1) out += '<span class="gap">&hellip;</span>';
-  for (let p = from; p <= to; p++) out += p === page ? `<span class="current">${p}</span>` : link(p, p);
+  for (let p = from; p <= to; p++) out += p === page ? `<span class="current">${p}</span>` : link(p, p, Math.abs(p - page) > 1 ? 'far' : '');
   if (to < numPages) out += '<span class="gap">&hellip;</span>';
   if (page < numPages) out += link(page + 1, '&rsaquo;') + link(numPages, '&raquo;');
   return `<section class="pagination">${out}</section>`;
@@ -808,7 +808,15 @@ function tvFocus(isPoll, at) {
   }
   const page = document.getElementById('image-container');
   if (page) { page.tabIndex = 0; page.setAttribute('data-tv-autofocus', ''); page.focus({ preventScroll: true }); return; }
-  const first = ['.gallery .cover', '.video-card .vthumb', '.img-tile', '.img-full', '#info .buttons a', '#tag-container .tag', '#add-btn', '.container a[href], .container button']
+  // A video and a single picture take the remote's keys themselves (play and seek; previous, next and full size).
+  const own = content.querySelector('#player-container video, .img-full');
+  if (own) {        // focused directly: focusFirst passes over a video that has no height yet
+    own.tabIndex = 0;
+    own.setAttribute('data-tv-autofocus', '');
+    own.focus({ preventScroll: true });
+    return;
+  }
+  const first = ['.gallery .cover', '.video-card .vthumb', '.img-tile', '#info .buttons a', '#tag-container .tag', '#add-btn', '.container a[href], .container button']
     .map((s) => content.querySelector(s)).find(Boolean);
   if (first) { first.setAttribute('data-tv-autofocus', ''); setTimeout(() => window.TV.focusFirst(), 0); }
 }
