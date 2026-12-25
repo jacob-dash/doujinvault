@@ -401,7 +401,7 @@ async function imagePage(id) {
         </div>
       </div>
     </div>`;
-  keyHandler = (e) => {
+  const keys = (e) => {
     if (e.target.matches('input, textarea') || e.ctrlKey || e.altKey || e.metaKey) return;
     if (TV_ON && e.target.closest && e.target.closest('nav, .img-side, .img-tools')) return;
     if ((e.key === 'ArrowRight' || e.key === 'd') && im.next) { e.preventDefault(); navigate(href(im.next)); }
@@ -414,6 +414,7 @@ async function imagePage(id) {
       const box = document.getElementById('img-full');
       const leave = new AbortController();     // ends the listeners when another page is drawn
       rdStop = () => leave.abort();
+      keyHandler = keys;
       // Click: fit to the window, or the picture at its own size.
       box.addEventListener('click', () => box.classList.toggle('fit'));
       onSwipe(box, (forward) => {

@@ -77,6 +77,7 @@ function showLock(message = '', auto = takeAutoWake()) {
   clearTimeout(pollTimer);
   keyHandler = null;
   rdLeave();
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   document.documentElement.classList.remove('reading');
   setTitle(auto ? 'Opening' : 'Locked');
   content.innerHTML = `<div class="container add-box lock-box">

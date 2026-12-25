@@ -13,6 +13,8 @@ unlock flow) are in the owner's private notes (SPHERE.md).
   Python 3.13 (`$LOCALAPPDATA/Programs/Python/Python313/python.exe`; Python is not on PATH). The pre-push hook
   (`.githooks/pre-push`) byte-compiles every tracked `.py` file and runs them: `sh .githooks/pre-push`.
   Enable once per clone: `git config privacy-guard.localhooks .githooks`. `SPHERE_CHECKS=off git push` skips it.
+- After changing the reader (`server/web/reader.js`): `python tests/reader_browser_check.py` with a Python that has
+  Playwright. It starts no vault; the library in it is made up.
 - Trying a change: only on a throwaway vault, with its own data folder, a spare port and no short-name alias:
   `VAULT_DATA=<empty temp folder> VAULT_PORT=<spare port> VAULT_ALIAS= "$LOCALAPPDATA/Programs/Python/Python313/python.exe" server/vault.py`
   Stop it afterwards (kill the process tree) and delete the temp folder.

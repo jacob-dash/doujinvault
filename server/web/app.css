@@ -206,7 +206,8 @@ html.reading #content { flex: 1 1 0; min-height: 0; padding-bottom: 0; display: 
 #image-container.rd-width img { width: min(100%, 1100px); max-height: none; margin: 0 auto; }
 #image-container.rd-strip { touch-action: auto; }
 .rd-page { position: relative; width: min(100%, 900px); margin: 0 auto; background: var(--bg-primary); }
-#image-container .rd-page img { width: 100%; height: 100%; }
+.rd-page::before { content: ""; display: block; padding-top: calc(100% / var(--r)); }      /* the page's shape; older TVs lack aspect-ratio */
+#image-container .rd-page img { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
 /* fullscreen, or a phone on its side: the page gets the menu's room (the way back is in the reader bar) */
 html.reading:fullscreen nav { display: none; }
 @media (max-height: 479px) { html.reading:not(.tv) nav { display: none; } }
