@@ -22,6 +22,8 @@ const ICONS = {
   first: '<path d="M12 5.5L5.5 12l6.5 6.5M18.5 5.5L12 12l6.5 6.5"/>',
   lock: '<path d="M7 11V8a5 5 0 0 1 10 0v3M5.5 11h13v9.5h-13zM12 15v2"/>',
   last: '<path d="M12 5.5l6.5 6.5-6.5 6.5M5.5 5.5L12 12l-6.5 6.5"/>',
+  layout: '<path d="M12 5.5v13M4 5.5h16v13H4z"/>',
+  full: '<path d="M4.5 9V4.5H9M15 4.5h4.5V9M19.5 15v4.5H15M9 19.5H4.5V15"/>',
   translate: '<path d="M4 5.5h9M8.5 3.5v2M11 5.5c-.8 3.8-3.3 6.6-6.5 8M6.5 8.5c1.2 2.2 3 3.8 5 4.8M12.5 20.5l4-10 4 10M14 17h5"/>',
 };
 const icon = (name, filled) => `<svg class="ic${filled ? ' fill' : ''}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
@@ -74,6 +76,7 @@ function showLock(message = '', auto = takeAutoWake()) {
   lockShown = true;
   clearTimeout(pollTimer);
   keyHandler = null;
+  rdLeave();
   document.documentElement.classList.remove('reading');
   setTitle(auto ? 'Opening' : 'Locked');
   content.innerHTML = `<div class="container add-box lock-box">
@@ -359,9 +362,7 @@ async function gallery(id) {
   return { html, pending: g.status === 'queued' || g.status === 'downloading' };
 }
 
-/* ----------------------------------------------------------------- reader */
-
-const readerCache = {};
+/* ------------------------------------------ reader: page translation (the reader itself is reader.js) */
 
 /* Translation over the page: boxes where the local model found text; hovering (or tapping) one shows its
    translation, "shown" draws every translation over its bubble. Pages are read on this PC by the vault. */
@@ -427,7 +428,12 @@ async function tlLoad(g, n, layer) {
   for (;;) {
     if (!layer.isConnected) return;
     const busy = r && (r.state === 'queued' || r.state === 'working');
-    if (dot) { dot.hidden = !busy; dot.title = busy ? 'Reading this page' : ''; }
+    if (dot) {      // several pages can be on screen: the dot stays until none is being read
+      dot.waiting = dot.waiting || new Set();
+      dot.waiting[busy ? 'add' : 'delete'](n);
+      dot.hidden = !dot.waiting.size;
+      dot.title = dot.waiting.size ? 'Reading this page' : '';
+    }
     if (!busy) break;
     await new Promise((ok) => setTimeout(ok, 1500));
     r = await api(`/galleries/${g.id}/text/${n}`).catch(() => null);
@@ -439,71 +445,6 @@ async function tlLoad(g, n, layer) {
     const b = content.querySelector('.tl-btn');
     if (b) b.title = 'Translation needs the local model: run get-ocr-model.ps1 in the vault folder';
   }
-}
-
-async function reader(id, n) {
-  const g = readerCache[id] || await api('/galleries/' + id);
-  if (g.status === 'complete') readerCache[id] = g;
-  const total = g.pages.length;
-  n = Math.min(Math.max(n, 1), total || 1);
-  const page = g.pages[n - 1];
-  if (!page) return { html: '<div class="container index-container"><div class="empty">No pages downloaded yet.</div></div>' };
-  setTitle(`${g.pretty || g.title} - Page ${n}`);
-  const href = (p) => `/g/${id}/${p}/`;
-  const step = (name, p, label, on) => `<a class="${on ? '' : 'invisible'}" href="${href(p)}" title="${label}" aria-label="${label}">${icon(name)}</a>`;
-  const bar = `<section class="reader-bar">
-      <a class="back" href="/g/${id}/" title="Back to the gallery">${icon('prev')}<span>${esc(g.pretty || g.title)}</span></a>
-      <div class="reader-pagination">
-        ${step('first', 1, 'First page', n > 1)}${step('prev', n - 1, 'Previous page', n > 1)}
-        <button class="page-number" data-jump title="Jump to page"><span class="current">${n}</span><span class="of">of</span><span class="num-pages">${total}</span></button>
-        ${step('next', n + 1, 'Next page', n < total)}${step('last', total, 'Last page', n < total)}
-      </div>
-      <div class="reader-tools">${tlButton(g)}</div>
-    </section>`;
-  const go = (p) => navigate(p < 1 ? `/g/${id}/` : p > total ? `/g/${id}/` : href(p));
-  keyHandler = (e) => {
-    if (e.target.matches('input, textarea') || e.ctrlKey || e.altKey || e.metaKey) return;
-    if (TV_ON && e.target.closest && e.target.closest('nav, .reader-bar')) return;
-    if (e.key === 'ArrowRight' || e.key === 'd') { e.preventDefault(); go(n + 1); }
-    else if (e.key === 'ArrowLeft' || e.key === 'a') { e.preventDefault(); go(n - 1); }
-    else if (e.key === 't') { e.preventDefault(); tlCycle(g); render(); }
-  };
-  for (const next of g.pages.slice(n, n + 2)) new Image().src = BASE + next.src;  // preload
-  return {
-    html: `${bar}<section id="image-container"><img src="${esc(page.src)}" width="${page.w || ''}" height="${page.h || ''}" alt="Page ${n}"><div class="tl-layer" id="tl-layer"></div></section>`,
-    after() {
-      const box = document.getElementById('image-container');
-      const img = box.querySelector('img');
-      const layer = document.getElementById('tl-layer');
-      const place = () => tlPlace(img, layer);
-      img.addEventListener('load', place);
-      new ResizeObserver(place).observe(box);
-      place();
-      if (tlOn(g)) tlLoad(g, n, layer);
-      content.querySelector('[data-tl]').addEventListener('click', () => { tlCycle(g); render(); });
-      layer.addEventListener('click', (e) => {
-        const hit = e.target.closest('.tl-box');
-        if (!hit) return;
-        e.stopPropagation();        // a tap on a bubble shows its translation instead of turning the page
-        const was = hit.classList.contains('pinned');
-        layer.querySelectorAll('.pinned').forEach((el) => el.classList.remove('pinned'));
-        hit.classList.toggle('pinned', !was);
-      });
-      box.addEventListener('click', (e) => {
-        if (e.detail === 0) return go(n + 1);   // Enter on a remote / keyboard: next page
-        const r = e.currentTarget.getBoundingClientRect();
-        go((e.clientX - r.left) < r.width * 0.35 ? n - 1 : n + 1);
-      });
-      content.querySelectorAll('[data-jump]').forEach((b) => b.addEventListener('click', () => {
-        ask({ title: 'Jump to page', text: `1 to ${total}`, ok: 'Go', input: { type: 'number', value: n, min: 1, max: total } }).then((v) => {
-          const p = parseInt(v, 10);
-          if (p >= 1 && p <= total) navigate(href(p));
-        });
-      }));
-    },
-    keepScroll: false,
-    reading: true,
-  };
 }
 
 /* ----------------------------------------------------------------- videos */
@@ -733,7 +674,7 @@ const routes = [
 async function render(isPoll = false) {
   const token = ++renderToken;
   clearTimeout(pollTimer);
-  if (!isPoll) keyHandler = null;
+  if (!isPoll) { keyHandler = null; rdLeave(); }
   let view;
   try {
     const path = here();
@@ -756,6 +697,7 @@ async function render(isPoll = false) {
   // TV: a background refresh must not drop the remote's focus; it goes back to the same control afterwards.
   const tvAt = TV_ON && isPoll && focused && content.contains(focused) ? [...content.querySelectorAll(TV_TARGETS)].indexOf(focused) : -1;
   document.documentElement.classList.toggle('reading', Boolean(view.reading));   // reader: no page scrolling at all
+  if (!view.reading && document.fullscreenElement) document.exitFullscreen().catch(() => {});
   content.innerHTML = based(view.html);
   if (view.after) view.after();
   if (isPoll || view.keepScroll) scrollTo(0, y);

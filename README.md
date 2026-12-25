@@ -110,6 +110,13 @@ results are stored like pages (encrypted in an encrypted vault).
 - The model and the detector are loaded when a page needs reading and let go three minutes after the last one, so
   they use no memory the rest of the time.
 
+## Reading layouts
+
+The reader picks a layout for the screen and the pages: two pages side by side where both fit, one page on phones and
+TVs, full width on a phone held sideways, and a long strip for webtoon-style pages. The layout button (or **L**) chooses
+one yourself; the choice is kept per device. **Right to left** sets which side the first of two pages is on.
+Swipe, tap, click or use the arrow keys to turn pages; **F** is fullscreen.
+
 ## Shrinking videos
 
 Videos are saved as H.264. **Shrink videos** on the **Add** page re-encodes them as HEVC (H.265), about a third
