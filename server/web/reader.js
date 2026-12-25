@@ -61,6 +61,32 @@ function rdMenu() {
       <button data-rd-rtl class="rd-sep${rdRtl ? ' on' : ''}" aria-pressed="${rdRtl}">Right to left</button></div>`;
 }
 
+// Swipe sideways to turn: left is on, right is back, the same way round as the arrow keys. Used by the reader and by
+// single pictures (images.js). The element needs touch-action: pan-y pinch-zoom, and auto while it has .zoomed.
+function onSwipe(el, turn, signal) {
+  const on = (target, type, fn) => target.addEventListener(type, fn, { signal, passive: true });
+  const zoomed = () => Boolean(window.visualViewport && visualViewport.scale > 1.05);
+  // A page that is pinched larger moves under the finger instead.
+  if (window.visualViewport) {
+    const mark = () => el.classList.toggle('zoomed', zoomed());
+    on(visualViewport, 'resize', mark);
+    mark();
+  }
+  let from = null;
+  on(el, 'touchstart', (e) => {
+    const t = e.touches[0];
+    // The outer edge belongs to the phone's own back gesture.
+    from = e.touches.length === 1 && !zoomed() && t.clientX > 24 && t.clientX < innerWidth - 24 ? { x: t.clientX, y: t.clientY, at: Date.now() } : null;
+  });
+  on(el, 'touchcancel', () => { from = null; });
+  on(el, 'touchend', (e) => {
+    if (!from || e.touches.length) return;
+    const t = e.changedTouches[0], dx = t.clientX - from.x, dy = t.clientY - from.y, quick = Date.now() - from.at < 800;
+    from = null;
+    if (quick && Math.abs(dx) >= 45 && Math.abs(dx) >= Math.abs(dy) * 1.5) turn(dx < 0);
+  });
+}
+
 async function reader(id, n) {
   const g = readerCache[id] || await api('/galleries/' + id);
   if (g.status === 'complete') readerCache[id] = g;
@@ -222,33 +248,8 @@ async function reader(id, n) {
       });
       if (canFull) on(content.querySelector('[data-rd-full]'), 'click', full);
 
-      // Swipe sideways to turn: left is on, right is back, the same way round as the arrow keys.
-      let swipe = null, swiped = 0;
-      if (!strip) {
-        const zoomed = () => Boolean(window.visualViewport && visualViewport.scale > 1.05);
-        // A page that is pinched larger moves under the finger instead.
-        if (window.visualViewport) {
-          const mark = () => box.classList.toggle('zoomed', zoomed());
-          on(visualViewport, 'resize', mark);
-          mark();
-        }
-        on(box, 'touchstart', (e) => {
-          const t = e.touches[0];
-          // The outer edge belongs to the phone's own back gesture.
-          swipe = e.touches.length === 1 && !zoomed() && t.clientX > 24 && t.clientX < innerWidth - 24 ? { x: t.clientX, y: t.clientY, at: Date.now() } : null;
-        }, { passive: true });
-        on(box, 'touchcancel', () => { swipe = null; }, { passive: true });
-        on(box, 'touchend', (e) => {
-          if (!swipe || e.touches.length) return;
-          const t = e.changedTouches[0], dx = t.clientX - swipe.x, dy = t.clientY - swipe.y, quick = Date.now() - swipe.at < 800;
-          swipe = null;
-          if (!quick || Math.abs(dx) < 45 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
-          swiped = Date.now();
-          go(dx < 0 ? after() : before());
-        }, { passive: true });
-      }
+      if (!strip) onSwipe(box, (forward) => go(forward ? after() : before()), stop.signal);
       on(box, 'click', (e) => {
-        if (Date.now() - swiped < 400) return;
         if (e.detail === 0) return go(after());   // Enter on a remote / keyboard: next page
         const r = box.getBoundingClientRect();
         const back = (e.clientX - r.left) < r.width * 0.35;

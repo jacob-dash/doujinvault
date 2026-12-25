@@ -104,6 +104,11 @@ nav .menu li.menu-favorites.active > a { background: var(--accent); }
   padding: 2px 3px; line-height: 15px; font-size: 13px; font-weight: 700; text-align: center; color: var(--text); background: var(--bg-elevated);
   border-radius: 0 0 .3em .3em; overflow-wrap: anywhere;
 }
+.gallery .caption .short { display: none; }
+@media (hover: none) {      /* no hover to unfold a long name: show the title itself, without event, circle and language */
+  html:not(.tv) .gallery .caption .full { display: none; }
+  html:not(.tv) .gallery .caption .short { display: inline; }
+}
 .gallery:hover { z-index: 20; }
 .gallery:hover .caption { max-height: none; background: var(--bg-input); color: var(--bright); box-shadow: 0 10px 20px var(--shadow); }
 .gallery .cover img { transition: filter .12s; }
@@ -144,7 +149,7 @@ nav .menu li.menu-favorites.active > a { background: var(--accent); }
 /* one row: facts on the left, a joined button strip on the right */
 .actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 14px; margin: 8px 0; padding: 6px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 .actions .meta { display: flex; flex-wrap: wrap; color: var(--text-secondary); font-size: 13px; }
-.actions .meta span + span::before { content: "\00b7"; margin: 0 7px; color: var(--text-muted); }
+.actions .meta span:not(#gallery_id .hash):not(:last-child)::after { content: "\00b7"; margin: 0 7px; color: var(--text-muted); font-weight: 400; }
 .actions .buttons { display: flex; flex-wrap: wrap; gap: 5px; }
 .actions .buttons .btn { display: inline-flex; align-items: center; height: 32px; line-height: 1; padding: 0 13px 0 10px; margin: 0; font-size: 13px; border-radius: 3px; }
 .actions .buttons .btn[data-del]:hover { background: #a3142d; }
@@ -284,7 +289,8 @@ table.queue .btn { margin: 0 0 0 4px; }
 
 /* ---- responsive ---- */
 @media (max-width: 1200px) {
-  nav .search { flex-basis: 35%; }
+  nav .search { flex: 1 1 150px; min-width: 150px; }      /* the whole menu stays on one row */
+  nav .collapse { flex: 0 1 auto; }
   .container { border-radius: 0; }
 }
 @media (max-width: 1150px) {
@@ -292,11 +298,13 @@ table.queue .btn { margin: 0 0 0 4px; }
 }
 @media (max-width: 1100px) {
   #hamburger { display: inline-flex; }
-  nav .search { flex: 1 1 auto; margin-right: 5px; }
+  nav .search { flex: 1 1 0; min-width: 0; margin-right: 5px; }
   nav .collapse { flex: 0 0 100%; display: block; overflow: hidden; max-height: 0; transition: max-height .4s; }
   nav.open .collapse { max-height: 600px; }
-  nav .menu { display: block; }
-  nav .menu li a { height: 42px; line-height: 42px; }
+  /* the open menu: a few short rows instead of a column that fills the screen */
+  nav .menu { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); }
+  nav .menu li a { height: 44px; line-height: 44px; }
+  nav .menu li.menu-lock a { justify-content: center; }
 }
 @media (max-width: 800px) {
   .gallery { width: calc(25% - 4px); margin: 2px 2px 37px; }
@@ -310,9 +318,30 @@ table.queue .btn { margin: 0 0 0 4px; }
   .gallery { width: calc(33.333% - 3px); margin: 1.5px 1.5px 37px; }
   .container { padding: 8px 4px; }
   .reader-bar .back span { display: none; }
+  /* filters: whole-width rows with equal parts; many of them scroll sideways */
+  .sort { padding: 0 4px; }
+  .sort .sort-type { display: flex; margin: 6px 0 0; overflow-x: auto; scrollbar-width: none; }
+  .sort .sort-type a { flex: 1 0 auto; }
+  .sort .sort-type input { width: 100%; }
+  .pagination .far { display: none; }
+  .img-view .img-tools .buttons { width: 100%; }
+  .img-view .img-tools .buttons .btn { flex: 1; justify-content: center; padding: 0 4px; }
+  /* what can be done with a gallery or video: one row of equal buttons */
+  .actions .buttons { width: 100%; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
+  .actions .buttons .btn { flex-direction: column; justify-content: center; gap: 4px; height: 52px; padding: 0 2px; font-size: 12px; }
+  .actions .buttons .ic { margin: 0; width: 18px; height: 18px; }
+  /* downloads: the name on its own line, state and buttons under it */
+  table.queue, table.queue tbody { display: block; }
+  table.queue tr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; padding: 8px 0; border-top: 1px solid var(--border); }
+  table.queue td { border: 0; padding: 2px 0; }
+  table.queue td.t { flex: 0 0 100%; }
+  /* suggestions as wide as the screen, not as the search box */
+  nav .search { position: static; }
+  #suggest { left: 4px; right: 4px; min-width: 0; }
   .reader-pagination [data-step=first], .reader-pagination [data-step=last] { display: none; }   /* room for the tools; the page number jumps */
   .reader-pagination .page-number { min-width: 64px; padding: 0 6px; }
 }
+@media (max-width: 380px) { section.pagination a, section.pagination span:not(.gap) { min-width: 34px; padding: 0 4px; } }
 @media (max-width: 500px) {
   .gallery { width: calc(50% - 2px); margin: 1px 1px 37px; }
 }
@@ -439,7 +468,8 @@ dialog.vdialog[open] { animation: vdialog-in .14s ease-out; }
 .img-stage { position: relative; border-radius: 5px; background: var(--bg-page); min-height: 240px; display: flex; align-items: center; justify-content: center; }
 .img-full { width: 100%; text-align: center; cursor: zoom-out; overflow-x: auto; }
 .img-full img { display: inline-block; vertical-align: middle; max-width: none; height: auto; }
-.img-full.fit { cursor: zoom-in; }
+.img-full.fit { cursor: zoom-in; touch-action: pan-y pinch-zoom; }
+.img-full.zoomed { touch-action: auto; }
 .img-full.fit img { max-width: 100%; max-height: calc(100vh - 130px); width: auto; }
 .img-arrow { position: absolute; top: 0; bottom: 0; width: 14%; max-width: 110px; display: flex; align-items: center; color: var(--bright);
   opacity: 0; transition: opacity .15s; }
@@ -452,7 +482,14 @@ dialog.vdialog[open] { animation: vdialog-in .14s ease-out; }
   .img-layout { flex-direction: column; padding: 8px; }
   .img-view { flex-direction: column-reverse; }
   .img-side { flex: none; width: 100%; }
-  .img-layout:not(.img-view) .img-tags { max-height: 150px; overflow-y: auto; }
+  /* tags as chips: one row to swipe through above the pictures, all of them under a single picture */
+  .img-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+  .img-layout:not(.img-view) .img-side h3 { display: none; }
+  .img-layout:not(.img-view) .img-tags { flex-wrap: nowrap; overflow-x: auto; margin-top: 8px; padding-bottom: 4px; }
+  .img-tags li { flex: none; align-items: center; gap: 0; padding: 0; border-radius: 3px; background: var(--bg-input); }
+  .img-tags .tname { padding: 0 6px 0 10px; line-height: 36px; color: var(--text); font-weight: 700; }
+  .img-tags .tcount { padding-right: 10px; }
+  .img-tags .pm { order: 1; width: 34px; line-height: 36px; font-size: 16px; color: var(--text); border-left: 1px solid var(--bg-raised); }
   .img-grid { --row: 120px; gap: 4px; }
   .img-upload { flex-wrap: wrap; }
   .img-upload input { flex: 1 1 100%; }
@@ -460,18 +497,34 @@ dialog.vdialog[open] { animation: vdialog-in .14s ease-out; }
 
 /* ---- phones: finger-sized targets ---- */
 @media (pointer: coarse) {
-  .tag .name, .tag .count { min-height: 32px; }
   .tag { margin: .2em; }
   .sort .sort-type a, .sort .sort-type .sort-name { padding: .7em .9em; }
   .pagination a, .pagination span { min-width: 40px; height: 40px; line-height: 40px; }
   .reader-bar, .reader-bar .back, .reader-pagination a, .reader-pagination .page-number { height: 44px; }
   .reader-pagination a { width: 44px; }
   .rd-menu button { min-height: 44px; }
-  .btn-thin { height: 36px; line-height: 36px; }
+  .btn-thin { height: 40px; line-height: 40px; }
+  .btn-thin.btn { min-width: 40px; }
+  .add-box .btn, .vdialog .btn, .vdialog input, .add-box form input[type=password] { height: 44px; }
+  .add-box .btn { line-height: 44px; }
+  .tag .name, .tag .count { min-height: 36px; }
+  /* 16px: iPhones zoom the whole page into any smaller field */
+  nav .search input, .sort .sort-type input, .add-box textarea, .add-box form input[type=password], .vdialog input,
+  .tag-field input, .tag-field textarea, .img-edit input { font-size: 16px; }
+  .sort .sort-type input, .tag-field input, .img-edit input { min-height: 40px; }
+  #suggest .sg-item, .tag-sg-item { min-height: 44px; align-items: center; }
   nav .search input, nav .search .btn { height: 40px; }
   #hamburger { height: 40px; width: 40px; margin: 3px 5px 3px auto; }
-  #suggest { top: 44px; }
+  #suggest { top: 46px; }
 }
+@media (pointer: coarse) and (min-width: 641px) { .actions .buttons .btn { height: 40px; } }
+@media (pointer: coarse) and (min-width: 761px) {      /* tablets: the tag list beside the pictures */
+  .img-tags li { align-items: center; }
+  .img-tags .pm { width: 32px; line-height: 38px; font-size: 16px; }
+  .img-tags .tname { padding: 9px 0; }
+}
+/* the search and the menu stay in reach in a long list, unless the screen is too low to give up the room */
+@media (pointer: coarse) and (min-height: 480px) { html:not(.tv) nav { position: sticky; top: 0; } }
 
 /* ---- TV mode (html.tv, set by tv.js: TV browsers, or ?tv=1 for testing) ----
    Read from across a room on a 1080p screen: zoomed 1.5x (14px text reads as 21px), and everything keeps 32px
@@ -486,9 +539,12 @@ html.tv .lock-box { margin-top: calc(12vh / var(--tvz)); }
 html.tv .badge, html.tv .gallery .state, html.tv .video-card .duration, html.tv .video-card .site { font-size: 12px; }
 /* What the mouse shows on hover, the remote shows on focus. */
 html.tv .gallery:focus-within { z-index: 20; }
+html.tv .gallery:not(:focus-within) .caption .full { display: none; }
+html.tv .gallery:not(:focus-within) .caption .short { display: inline; }
 html.tv .gallery:focus-within .caption { max-height: none; background: var(--bg-input); color: var(--bright); box-shadow: 0 10px 20px var(--shadow); }
 html.tv nav .menu li a:focus-visible, html.tv .sort .sort-type a:focus-visible, html.tv .pagination a:focus-visible { outline-offset: -4px !important; background: var(--bg-elevated); color: var(--bright); }
 html.tv .reader-bar :focus-visible { outline-offset: -4px !important; }
 html.tv #cover a { display: block; }
+html.tv .img-arrow { opacity: .8; }
 html.tv #image-container { cursor: default; }
 html.tv #image-container:focus-visible { outline: none !important; box-shadow: none !important; }
