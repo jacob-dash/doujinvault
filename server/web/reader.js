@@ -37,6 +37,7 @@ function rdAuto(pages, { w, h, touch, tv }) {
 let rdMode = RD_NAMES[localStorage.getItem('vault.layout')] ? localStorage.getItem('vault.layout') : 'auto';
 let rdRtl = localStorage.getItem('vault.rtl') !== '0';      // two pages: the first one on the right, as in manga
 let rdRelayout = null;      // while reading: called when the window changes
+let rdPlace = null;         // where a scrolling layout was, for the redraw that follows
 let rdStop = null;          // takes down the open reader's observers and timers
 const readerCache = {};
 
@@ -95,7 +96,7 @@ async function reader(id, n) {
   if (!g.pages[n - 1]) return { html: '<div class="container index-container"><div class="empty">No pages downloaded yet.</div></div>' };
 
   const layout = rdLayout(g.pages);
-  const strip = layout === 'strip';
+  const strip = layout === 'strip', scrolls = strip || layout === 'width';
   const groups = layout === 'spread' ? rdSpreads(g.pages) : g.pages.map((_, i) => [i]);
   const at = () => groups.findIndex((s) => s.includes(n - 1));
   const label = () => groups[at()].map((i) => i + 1).join('-');
@@ -125,36 +126,19 @@ async function reader(id, n) {
     return `<img ${src ? `src="${esc(p.src)}"` : ''} width="${p.w || ''}" height="${p.h || ''}" alt="Page ${i + 1}" draggable="false"><div class="tl-layer" data-n="${i + 1}"></div>`;
   };
   const body = strip
-    ? g.pages.map((p, i) => `<div class="rd-page" data-n="${i + 1}" style="aspect-ratio:${rdRatio(p).toFixed(4)}">${picture(i, false)}</div>`).join('')
+    ? g.pages.map((p, i) => `<div class="rd-page" data-n="${i + 1}" style="--r:${rdRatio(p).toFixed(4)}">${picture(i, false)}</div>`).join('')
     : groups[at()].map((i) => picture(i, true)).join('');
 
   let go = (p) => navigate(href(p));        // the long strip scrolls instead
+  let redraw = () => render();
   const full = () => {
     const r = document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
     if (r) r.catch(() => {});
   };
-  const setMode = (m) => { rdMode = m; localStorage.setItem('vault.layout', m); render(); };
+  const setMode = (m) => { rdMode = m; localStorage.setItem('vault.layout', m); redraw(); };
 
-  rdRelayout = () => { if (rdLayout(g.pages) !== layout) render(); };
-  keyHandler = (e) => {
-    if (e.target.matches('input, textarea') || e.ctrlKey || e.altKey || e.metaKey) return;
-    if (TV_ON && e.target.closest && e.target.closest('nav, .reader-bar')) return;
-    const box = document.getElementById('image-container');
-    const dir = { ArrowDown: 1, ArrowUp: -1 }[e.key];
-    if (e.key === 'ArrowRight' || e.key === 'd') { e.preventDefault(); go(after()); }
-    else if (e.key === 'ArrowLeft' || e.key === 'a') { e.preventDefault(); go(before()); }
-    else if (e.key === 't') { e.preventDefault(); tlCycle(g); render(); }
-    else if (e.key === 'f' && canFull) { e.preventDefault(); full(); }
-    else if (e.key === 'l') {
-      e.preventDefault();
-      const keys = RD_MODES.map(([k]) => k);
-      setMode(keys[(keys.indexOf(rdMode) + 1) % keys.length]);
-    } else if (dir && box && (dir > 0 ? box.scrollTop + box.clientHeight < box.scrollHeight - 1 : box.scrollTop > 0)) {
-      e.preventDefault();       // at either end the key is left alone, so a TV remote can still reach the bar
-      box.scrollBy({ top: dir * (TV_ON ? box.clientHeight * 0.5 : 90) });
-    }
-  };
-  if (!strip) for (const next of g.pages.slice(groups[at()].at(-1) + 1, groups[at()].at(-1) + 3)) new Image().src = BASE + next.src;  // preload
+  const shown = groups[at()], end = shown[shown.length - 1] + 1;
+  if (!strip) for (const next of g.pages.slice(end, end + 2)) new Image().src = BASE + next.src;  // preload
 
   return {
     html: `${bar}<section id="image-container" class="rd-${layout}${layout === 'spread' && rdRtl ? ' rtl' : ''}">${body}</section>`,
@@ -164,18 +148,77 @@ async function reader(id, n) {
       const on = (el, type, fn, opts) => el.addEventListener(type, fn, { signal: stop.signal, ...opts });
       const layers = [...box.querySelectorAll('.tl-layer')];
       const place = () => layers.forEach((l) => { if (l.previousElementSibling.getAttribute('src')) tlPlace(l.previousElementSibling, l); });
-      const sizes = new ResizeObserver(place);
-      sizes.observe(box);
-      layers.forEach((l) => on(l.previousElementSibling, 'load', () => tlPlace(l.previousElementSibling, l)));
-      place();
       const translate = (l) => { if (l && tlOn(g) && !l.dataset.asked) { l.dataset.asked = '1'; tlLoad(g, Number(l.dataset.n), l); } };
       let stripTimer = null, near = null;
+
+      // Where the reader is, in the layouts that scroll: page n, and `part`, how far down that page the middle of the
+      // screen is ('top': the page starts at the top of the screen). Turning the phone or drawing the reader again goes
+      // back to it. Browsers without scroll anchoring (Safari before 27) would otherwise end up pages away.
+      const slots = strip ? [...box.children] : [box.querySelector('img')];
+      const slot = () => slots[strip ? n - 1 : 0];
+      const measure = () => `${box.clientWidth}x${box.clientHeight}`;
+      let part = 'top', held = -1, size = measure();
+      // held: the scroll position set from here. Until the reader scrolls away from it, n stays the page asked for, even
+      // where a short page leaves another one in the middle of the screen.
+      const restore = () => {
+        box.scrollTop = slot().offsetTop + (part === 'top' ? 0 : part * slot().offsetHeight - box.clientHeight / 2);
+        held = box.scrollTop;
+        size = measure();
+      };
+      const sizes = new ResizeObserver(() => { if (scrolls && measure() !== size) restore(); place(); });
+      sizes.observe(box);
+      layers.forEach((l) => on(l.previousElementSibling, 'load', () => {
+        if (layout === 'width' && box.scrollTop === held) restore();     // a page whose size was not known before
+        tlPlace(l.previousElementSibling, l);
+      }));
       rdStop = () => { stop.abort(); sizes.disconnect(); if (near) near.disconnect(); clearTimeout(stripTimer); };
+
+      // The current page is kept in the address and translated, along with the next one.
+      const settle = () => {
+        history.replaceState(null, '', BASE + href(n));
+        title();
+        translate(layers[n - 1]);
+        translate(layers[n]);
+      };
+      const setPage = (p) => {
+        if (p === n) return;
+        n = p;
+        content.querySelector('.page-number .current').textContent = n;
+        for (const [name, to, shown] of [['first', 1, n > 1], ['prev', n - 1, n > 1], ['next', n + 1, n < total], ['last', total, n < total]]) {
+          const link = content.querySelector(`[data-step="${name}"]`);
+          link.classList.toggle('invisible', !shown);
+          link.setAttribute('href', BASE + href(to));
+        }
+        clearTimeout(stripTimer);
+        stripTimer = setTimeout(settle, 250);
+      };
+      if (scrolls) {
+        if (rdPlace && rdPlace.id === id && rdPlace.n === n && rdPlace.layout === layout) part = rdPlace.part;
+        restore();
+        on(box, 'scroll', () => {
+          if (measure() !== size || Math.abs(box.scrollTop - held) < 1) return;
+          held = -1;
+          const mid = box.scrollTop + box.clientHeight / 2;
+          if (strip) {
+            let lo = 0, hi = slots.length - 1;
+            while (lo < hi) { const m = (lo + hi + 1) >> 1; if (slots[m].offsetTop <= mid) lo = m; else hi = m - 1; }
+            setPage(box.scrollTop + box.clientHeight >= box.scrollHeight - 2 ? total : lo + 1);
+          }
+          part = Math.abs(box.scrollTop - slot().offsetTop) < 2 ? 'top' : (mid - slot().offsetTop) / (slot().offsetHeight || 1);
+        }, { passive: true });
+      }
+      rdPlace = null;
+      place();
+      // Draws the reader again, for another setting, without losing the place.
+      redraw = () => {
+        if (strip) history.replaceState(null, '', BASE + href(n));
+        rdPlace = scrolls ? { id, n, layout, part } : null;
+        render();
+      };
+      rdRelayout = () => { if (rdLayout(g.pages) !== layout) redraw(); };
 
       if (!strip) layers.forEach(translate);
       else {
-        const slots = [...box.children];
-        const show = (p, behavior) => box.scrollTo({ top: slots[p - 1].offsetTop, behavior });
         // Pictures are fetched a couple of screens ahead of the scroll.
         near = new IntersectionObserver((seen) => {
           for (const s of seen) {
@@ -185,34 +228,13 @@ async function reader(id, n) {
             img.src = BASE + g.pages[Number(s.target.dataset.n) - 1].src;
           }
         }, { root: box, rootMargin: '200% 0px' });
-        show(n, 'instant');
         slots.forEach((s) => near.observe(s));
-        // The page in the middle of the screen is the current one: shown in the bar, kept in the address, translated.
-        const settle = () => {
-          history.replaceState(null, '', BASE + href(n));
-          title();
-          translate(layers[n - 1]);
-          translate(layers[n]);
+        go = (p) => {
+          if (p < 1 || p > total) return navigate(href(p));
+          setPage(p);
+          part = 'top';
+          restore();
         };
-        const track = () => {
-          const end = box.scrollTop + box.clientHeight >= box.scrollHeight - 2;
-          const mid = box.scrollTop + box.clientHeight / 2;
-          let lo = 0, hi = slots.length - 1;
-          while (lo < hi) { const m = (lo + hi + 1) >> 1; if (slots[m].offsetTop <= mid) lo = m; else hi = m - 1; }
-          const now = end ? total : lo + 1;
-          if (now === n) return;
-          n = now;
-          content.querySelector('.page-number .current').textContent = n;
-          for (const [name, p, shown] of [['first', 1, n > 1], ['prev', n - 1, n > 1], ['next', n + 1, n < total], ['last', total, n < total]]) {
-            const a = content.querySelector(`[data-step="${name}"]`);
-            a.classList.toggle('invisible', !shown);
-            a.setAttribute('href', BASE + href(p));
-          }
-          clearTimeout(stripTimer);
-          stripTimer = setTimeout(settle, 250);
-        };
-        on(box, 'scroll', track, { passive: true });
-        go = (p) => (p < 1 || p > total ? navigate(href(p)) : show(p, 'instant'));
         content.querySelectorAll('[data-step]').forEach((a) => on(a, 'click', (e) => {
           if (e.ctrlKey || e.shiftKey || e.metaKey) return;
           e.preventDefault();
@@ -222,9 +244,9 @@ async function reader(id, n) {
         settle();
       }
       // Focus lets Space, Page Down and the like scroll a layout taller than the screen.
-      if (!TV_ON && (strip || layout === 'width')) { box.tabIndex = -1; box.focus({ preventScroll: true }); }
+      if (!TV_ON && scrolls) { box.tabIndex = -1; box.focus({ preventScroll: true }); }
 
-      on(content.querySelector('[data-tl]'), 'click', () => { tlCycle(g); render(); });
+      on(content.querySelector('[data-tl]'), 'click', () => { tlCycle(g); redraw(); });
       for (const layer of layers) on(layer, 'click', (e) => {
         const hit = e.target.closest('.tl-box');
         if (!hit) return;
@@ -244,9 +266,36 @@ async function reader(id, n) {
         if (b.dataset.rdMode) return setMode(b.dataset.rdMode);
         rdRtl = !rdRtl;
         localStorage.setItem('vault.rtl', rdRtl ? '1' : '0');
-        render();
+        redraw();
       });
+      const closeMenu = () => { openMenu(false); menuBtn.focus(); };
       if (canFull) on(content.querySelector('[data-rd-full]'), 'click', full);
+
+      keyHandler = (e) => {
+        if (e.target.matches('input, textarea') || e.ctrlKey || e.altKey || e.metaKey) return;
+        if (TV_ON && e.target.closest && e.target.closest('nav, .reader-bar')) return;
+        const dir = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+        if (e.key === 'Escape' && !menu.hidden) { e.preventDefault(); closeMenu(); }
+        else if (e.key === 'ArrowRight' || e.key === 'd') { e.preventDefault(); go(after()); }
+        else if (e.key === 'ArrowLeft' || e.key === 'a') { e.preventDefault(); go(before()); }
+        else if (e.key === 't') { e.preventDefault(); tlCycle(g); redraw(); }
+        else if (e.key === 'f' && canFull) { e.preventDefault(); full(); }
+        else if (e.key === 'l') {
+          e.preventDefault();
+          const keys = RD_MODES.map(([k]) => k);
+          setMode(keys[(keys.indexOf(rdMode) + 1) % keys.length]);
+        } else if (dir && (dir > 0 ? box.scrollTop + box.clientHeight < box.scrollHeight - 1 : box.scrollTop > 0)) {
+          e.preventDefault();       // at either end the key is left alone, so a TV remote can still reach the bar
+          box.scrollBy({ top: dir * (TV_ON ? box.clientHeight * 0.5 : 90) });
+        }
+      };
+      // Back on a remote closes the open menu; far down a long page it goes to the bar first, which Up only reaches from
+      // the top. Back again leaves.
+      on(window, 'tv-back', (e) => {
+        if (!box.isConnected) return;
+        if (!menu.hidden) { e.preventDefault(); closeMenu(); }
+        else if (box.scrollTop > 0 && document.activeElement === box) { e.preventDefault(); menuBtn.focus(); }
+      });
 
       if (!strip) onSwipe(box, (forward) => go(forward ? after() : before()), stop.signal);
       on(box, 'click', (e) => {
